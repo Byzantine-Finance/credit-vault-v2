@@ -12,7 +12,7 @@ All the contracts are immutable.
 
 Vaults allocate assets to underlying markets via separate contracts called adapters.
 They hold positions on behalf of the vault.
-Adapters are also used to know how much these investments are worth (interest and loss realization).
+Adapters are also used to know how much these positions are worth (interest and loss realization).
 Because adapters hold positions in protocols where assets are allocated, they are susceptible to accrue [Rewards](#Rewards) for those protocols.
 
 An [adapter registry](https://github.com/morpho-org/vault-v2/blob/main/src/VaultV2.sol#L89-L97) is used to constrain which adapters a vault can have and add.
@@ -22,11 +22,11 @@ The following adapters are currently available:
 
 - [Morpho Market V1 Adapter V2](./src/adapters/MorphoMarketV1AdapterV2.sol) (Morpho Blue).
 - [Morpho Vault V1 Adapter](./src/adapters/MorphoVaultV1Adapter.sol).
-- Midnight Adapter. WIP
+- [Midnight Adapter](./src/adapters/midnight/README.md) (fixed-rate, fixed-maturity markets).
 
 ### Caps
 
-The funds allocation of the vault is constrained by an id-based caps system.
+The allocation of the vault is constrained by an id-based caps system.
 An id is an abstract identifier for a common risk factor of some positions (a collateral, an oracle, a protocol, etc.).
 Allocation on markets with a common id is limited by absolute caps and relative caps.
 Relative caps only constrain allocations, so they can be exceeded because of withdrawals from the vault.
@@ -36,8 +36,8 @@ Relative caps only constrain allocations, so they can be exceeded because of wit
 The allocator is responsible for ensuring that users can withdraw their assets at any time.
 This is done by managing the available idle liquidity and an optional liquidity adapter.
 
-Additionally, users can make use of the `forceDeallocate` function to withdraw from the vault if there are liquid markets, assuming that they are willing to pay the corresponding penalty.
-Indeed, the permissionless `forceDeallocate` function allows anyone to move assets from an adapter to the vault's idle assets (meaning the vault token balance).
+Additionally, depositors can make use of the `forceDeallocate` function to withdraw from the vault if there are liquid markets, assuming that they are willing to pay the corresponding penalty.
+Indeed, the `forceDeallocate` function allows to move assets from an adapter to the vault's idle assets (meaning the vault token balance).
 
 When users withdraw assets, the idle assets are taken in priority.
 If there is not enough idle liquidity, liquidity is taken from the liquidity adapter.
@@ -58,14 +58,15 @@ Also, a configuration can be _abdicated_, meaning that it won't be able to be se
 In-kind redemption is a mechanism that reduces the position of the user in the vault and increases their position in an underlying market.
 Exits through in-kind redemptions allow to exit the vault with the underlying position at any time, even when no underlying markets are liquid.
 Users can redeem in-kind thanks to the `forceDeallocate` function: flashloan liquidity, supply it to an adapter's market, and withdraw the liquidity through `forceDeallocate` before repaying the flashloan.
+With the Midnight adapter, the user instead buys the adapter's credit through `forceDeallocate`, at face value plus Midnight's settlement fee, then withdraws from the vault and repays the flashloan.
 
 A penalty for using forceDeallocate can be set per adapter, of up to 2%.
 This disincentivizes the manipulation of allocations, in particular of relative caps which are not checked on withdrawals.
-Note that the only friction to deallocating an adapter with a 0% penalty is the associated gas cost.
+Midnight also charges its settlement fee for in-kind redemptions.
 
 ### Non-custodial guarantees
 
-Non-custodial guarantees come from [in-kind redemptions](#in-kind-redemptions-with-forcedeallocate) and [timelocks](#curator-timelocks).
+Non-custodial guarantees come from [in-kind redemptions](#in-kind-redemptions) and [timelocks](#timelocks).
 These mechanisms ensure users that they can always withdraw their assets before any critical configuration change takes effect (if the right timelocks are not zero).
 
 ### Gates
@@ -105,7 +106,7 @@ Each fee goes to its respective recipient set by the curator.
 
 - **Allocator(s)**: The allocators' role is to handle the vault's allocation in and out of underlying markets (with the enabled adapters, and within the caps set by the curator).
   They also set the [liquidity adapter](#liquidity) and [max rate](#max-rate).
-  They are notably responsible for the vault's performance and liquidity.
+  Their allocations notably determine the vault's performance and liquidity.
 
 - **Sentinel(s)**: The sentinel role can be used to be able to derisk quickly a vault.
   They are able to revoke pending actions, deallocate funds to idle and decrease caps.
@@ -147,10 +148,13 @@ For the eligible vaults, the claimer is an automated program that runs daily and
 Compilation, testing and formatting with [forge](https://book.getfoundry.sh/getting-started/installation).
 Peripheral contracts are available in [src/periphery](./src/periphery/).
 
+Formal verification of Vault V2 is done with the [Certora Prover](https://www.certora.com/prover).
+See the [Certora README](./certora/README.md) for the full list of verified properties and the modeling assumptions they rely on.
+
 ## Audits
 
 All audits are stored in the [audits](./audits/)' folder.
 
 ## License
 
-Files in this repository are publicly available under license `GPL-2.0-or-later`, see [`LICENSE`](./LICENSE).
+`src/VaultV2.sol` and `src/VaultV2Factory.sol` are under `GPL-2.0-or-later` (see [`LICENSE`](./LICENSE)); all other files are under `MIT` (see [`LICENSE-MIT`](./LICENSE-MIT)).

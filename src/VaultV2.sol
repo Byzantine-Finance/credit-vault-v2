@@ -56,12 +56,12 @@ import {IReceiveSharesGate, ISendSharesGate, IReceiveAssetsGate, ISendAssetsGate
 /// ADAPTERS
 /// @dev Loose specification of adapters:
 /// - They must enforce that only the vault can call allocate/deallocate.
-/// - They must enter/exit markets only in allocate/deallocate.
+/// - They must report changes in allocation to the Vault (through allocate/deallocate).
 /// - They must return the right ids on allocate/deallocate. Returned ids must not repeat.
 /// - After a call to deallocate, the vault must have an approval to transfer at least `assets` from the adapter.
 /// - They must make it possible to make deallocate possible (for in-kind redemptions).
 /// - The totalAssets() calculation ignores markets for which the vault has no allocation.
-/// - They must not re-enter (directly or indirectly) the vault. They might not statically prevent it, but the curator must not interact with markets that can re-enter the vault.
+/// - During realAssets and allocate, they must not reenter the vault, directly or indirectly, via CALL or STATICCALL, except to call allocation. They might not statically prevent it, but the curator must not interact with markets that can re-enter the vault.
 /// - After an update, the sum of the changes returned after interactions with a given market must be exactly the current estimated position.
 /// @dev Ids being reused are useful to cap multiple investments that have a common property.
 /// @dev Allocating is prevented if one of the ids' absolute cap is zero and deallocating is prevented if the id's allocation is zero. This prevents interactions with zero assets with unknown markets. For markets that share all their ids, it will be impossible to "disable" them (preventing any interaction) without disabling the others using the same ids.
@@ -106,6 +106,7 @@ import {IReceiveSharesGate, ISendSharesGate, IReceiveAssetsGate, ISendAssetsGate
 ///     executableAt[decreaseTimelock::selector::newTimelock] + newTimelock
 /// ).
 /// @dev Nothing is checked on the timelocked data, so it could be not executable (function does not exist, argument encoding is wrong, function' conditions are not met, etc.), or clashing (e.g. increaseTimelock and decreaseTimelock for the same selector).
+/// @dev Due to calldata costs, submissions with large padding that need to be revoked may require deploying a dedicated revoker contract with the sentinel role.
 ///
 /// ABDICATION
 /// @dev When a timelocked function is abdicated, it can't be called anymore.
@@ -569,7 +570,7 @@ contract VaultV2 is IVaultV2 {
     {
         require(isAdapter[adapter], ErrorsLib.NotAdapter());
 
-        // forge-lint: disable-next-item(reentrancy-no-eth) adapters are trusted to not reenter.
+        // forge-lint: disable-next-item(reentrancy-no-eth) this reentrancy is proven to be safe.
         (bytes32[] memory ids, int256 change) = IAdapter(adapter).deallocate(data, assets, msg.sig, msg.sender);
 
         for (uint256 i; i < ids.length; i++) {
@@ -785,7 +786,7 @@ contract VaultV2 is IVaultV2 {
     /// @dev Returns shares withdrawn as penalty.
     /// @dev When calling this function, a penalty is taken from onBehalf, in order to discourage allocation manipulations.
     /// @dev The penalty is taken as a withdrawal for which assets are returned to the vault. In consequence, totalAssets is decreased normally along with totalSupply (the share price doesn't change except because of rounding errors), but the amount of assets actually controlled by the vault is not decreased.
-    /// @dev If a user has A assets in the vault, and that the vault is already fully illiquid, the optimal amount to force deallocate in order to exit the vault is min(liquidity_of_market, A / (1 + penalty)). This ensures that either the market is empty or that it leaves no shares nor liquidity after exiting.
+    /// @dev If a user has A assets in the vault, and that the vault is already fully illiquid, and the vault has been accrued in the current transaction, the optimal amount to force deallocate in order to exit the vault is min(liquidity_of_market, A / (1 + penalty)). This ensures that either the market is empty or that it leaves no shares nor liquidity after exiting.
     function forceDeallocate(address adapter, bytes memory data, uint256 assets, address onBehalf)
         external
         returns (uint256)

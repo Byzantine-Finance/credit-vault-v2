@@ -1,8 +1,8 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2025 Morpho Association
 pragma solidity ^0.8.0;
 
-import {ERC20} from "../../lib/openzeppelin-contracts/contracts/token/ERC20/ERC20.sol";
+import {ERC20} from "../../lib/metamorpho/lib/openzeppelin-contracts/contracts/token/ERC20/ERC20.sol";
 
 contract ERC20Mock is ERC20 {
     uint8 private immutable _decimals;

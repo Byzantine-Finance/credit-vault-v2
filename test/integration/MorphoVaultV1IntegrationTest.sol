@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2025 Morpho Association
 pragma solidity ^0.8.0;
 
@@ -14,7 +14,7 @@ import {
     MarketParamsLib,
     Id,
     MorphoBalancesLib
-} from "../../lib/metamorpho/test/forge/helpers/IntegrationTest.sol";
+} from "../../lib/metamorpho/test/v1.0/helpers/IntegrationTest.sol";
 
 import {IVaultV2Factory} from "../../src/interfaces/IVaultV2Factory.sol";
 import {IVaultV2} from "../../src/interfaces/IVaultV2.sol";
@@ -137,7 +137,7 @@ contract MorphoVaultV1IntegrationTest is BaseTest {
 
         // Approval.
         deal(address(underlyingToken), address(this), type(uint256).max);
-        underlyingToken.approve(address(vault), type(uint256).max);
+        SafeERC20Lib.safeApprove(address(underlyingToken), address(vault), type(uint256).max);
     }
 
     function setSupplyQueueIdle() internal {

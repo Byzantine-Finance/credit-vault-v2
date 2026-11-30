@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2025 Morpho Association
 pragma solidity 0.8.28;
 
@@ -9,7 +9,7 @@ import {IMorphoVaultV1Adapter} from "./interfaces/IMorphoVaultV1Adapter.sol";
 import {SafeERC20Lib} from "../libraries/SafeERC20Lib.sol";
 
 /// @dev Designed, developed and audited for Morpho Vaults V1 (V1.0 and V1.1) (also known as MetaMorpho). Integration with other vaults must be carefully assessed from a security standpoint.
-/// @dev One of the considerations when using it with other vaults is the underlying vault's gating: a gated vault might break in-kind redemptions by preventing the parent vault's depositors from depositing in the underlying vault.
+/// @dev One of the considerations when using it with other vaults is the liveness of deposits. A gated vault or a vault that can pause deposits (e.g. Vault V2) might break in-kind redemptions by preventing the parent vault's depositors from depositing in the underlying vault.
 /// @dev This adapter must be used with Morpho Vaults V1 that are protected against inflation attacks with an initial deposit. See https://docs.openzeppelin.com/contracts/5.x/erc4626#inflation-attack.
 /// @dev Must not be used with a Morpho Vault V1 which has a market with an Irm that can re-enter the parent vault or the adapter.
 /// @dev Morpho Vaults V1.1 do not realize bad debt, so Morpho Vaults V2 supplying in them will not realize the corresponding bad debt.
@@ -17,6 +17,7 @@ import {SafeERC20Lib} from "../libraries/SafeERC20Lib.sol";
 /// @dev Shares of the Morpho Vault V1 cannot be skimmed (unlike any other token).
 /// @dev If expectedSupplyAssets reverts for a market of the morphoVaultV1, realAssets will revert and the vault will not be able to accrueInterest.
 /// @dev Shouldn't be used alongside another adapter that re-uses the id (abi.encode("this", address(this)).
+/// @dev Shouldn't be used with a token whose max allowance is small and decreases on transfers, because the adapter only approves type(uint256).max once, in the constructor.
 contract MorphoVaultV1Adapter is IMorphoVaultV1Adapter {
     /* IMMUTABLES */
 

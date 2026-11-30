@@ -1,25 +1,34 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2025 Morpho Association
 pragma solidity ^0.8.0;
 
 import "../lib/forge-std/src/Test.sol";
-import {MidnightAdapterFactory} from "../src/adapters/MidnightAdapterFactory.sol";
+import {Vm} from "../lib/forge-std/src/Vm.sol";
+import {MidnightAdapterFactory} from "../src/adapters/midnight/MidnightAdapterFactory.sol";
+import {MidnightAdapter} from "../src/adapters/midnight/MidnightAdapter.sol";
 import {ERC20Mock} from "./mocks/ERC20Mock.sol";
-import {OracleMock} from "../lib/morpho-blue/src/mocks/OracleMock.sol";
+import {newTokenOfType} from "./mocks/TokenMocks.sol";
+import {SafeERC20Lib} from "../src/libraries/SafeERC20Lib.sol";
+import {OracleMock} from "../lib/morpho-blue/test/mocks/OracleMock.sol";
 import {VaultV2Mock} from "./mocks/VaultV2Mock.sol";
 import {AdapterMock} from "./mocks/AdapterMock.sol";
 import {IERC20} from "../src/interfaces/IERC20.sol";
 import {IAdapter} from "../src/interfaces/IAdapter.sol";
-import {IMidnightAdapter, IMidnightAdapterBase, MarketData} from "../src/adapters/interfaces/IMidnightAdapter.sol";
-import {MidnightAdapterPriceRatifierV1} from "../src/adapters/ratifiers/MidnightAdapterPriceRatifierV1.sol";
+import {
+    IMidnightAdapter,
+    IMidnightAdapterBase,
+    MarketData
+} from "../src/adapters/midnight/interfaces/IMidnightAdapter.sol";
 import {
     IMidnightAdapterPriceRatifierV1
-} from "../src/adapters/ratifiers/interfaces/IMidnightAdapterPriceRatifierV1.sol";
+} from "../src/adapters/midnight/ratifiers/interfaces/IMidnightAdapterPriceRatifierV1.sol";
 import {IVaultV2} from "../src/interfaces/IVaultV2.sol";
+import {IVaultV2Factory} from "../src/interfaces/IVaultV2Factory.sol";
 import {ISendSharesGate} from "../src/interfaces/IGate.sol";
 import {ErrorsLib} from "../src/libraries/ErrorsLib.sol";
-import {IMidnightAdapterFactory} from "../src/adapters/interfaces/IMidnightAdapterFactory.sol";
+import {IMidnightAdapterFactory} from "../src/adapters/midnight/interfaces/IMidnightAdapterFactory.sol";
 import {MathLib} from "../src/libraries/MathLib.sol";
+import {WAD} from "../src/libraries/ConstantsLib.sol";
 import {IMidnight, Offer, Market, CollateralParams} from "../lib/midnight/src/interfaces/IMidnight.sol";
 import {HashLib} from "../lib/midnight/src/ratifiers/libraries/HashLib.sol";
 import {TickLib, MAX_TICK} from "../lib/midnight/src/libraries/TickLib.sol";
@@ -34,7 +43,13 @@ import {
     CBP
 } from "../lib/midnight/src/libraries/ConstantsLib.sol";
 import {TakeAmountsLib} from "../lib/midnight/src/periphery/libraries/TakeAmountsLib.sol";
-import {SetterRatifier} from "../lib/midnight/src/ratifiers/SetterRatifier.sol";
+import {IKRCompatibleEnterGate} from "../src/adapters/midnight/gates/IKRCompatibleEnterGate.sol";
+import {IKRCompatibleEnterGateFactory} from "../src/adapters/midnight/gates/IKRCompatibleEnterGateFactory.sol";
+import {IIKRCompatibleEnterGate} from "../src/adapters/midnight/gates/interfaces/IIKRCompatibleEnterGate.sol";
+import {IWhitelistReceiveSharesGate} from "../src/periphery/gates/interfaces/IWhitelistReceiveSharesGate.sol";
+import {EnterGateMock} from "./mocks/EnterGateMock.sol";
+import {IWhitelistEnterSubGate} from "../src/adapters/midnight/gates/interfaces/IWhitelistEnterSubGate.sol";
+import {IEnterSubGate} from "../src/adapters/midnight/gates/interfaces/IEnterSubGate.sol";
 
 contract ExtraAssetsAdapter is IAdapter {
     uint256 public realAssets;
@@ -52,14 +67,43 @@ contract ExtraAssetsAdapter is IAdapter {
     }
 }
 
-/// @notice Realizes the losses of a midnight adapter in a market.
+contract NestedWithdrawAdapter is IAdapter {
+    VaultV2Mock internal immutable vault;
+    IAdapter internal immutable targetAdapter;
+    Market internal market;
+    uint256 internal immutable nestedAssets;
+
+    constructor(VaultV2Mock vault_, IAdapter targetAdapter_, Market memory market_, uint256 nestedAssets_) {
+        vault = vault_;
+        targetAdapter = targetAdapter_;
+        market = market_;
+        nestedAssets = nestedAssets_;
+        SafeERC20Lib.safeApprove(address(vault_.asset()), address(vault_), type(uint256).max);
+    }
+
+    function allocate(bytes memory, uint256, bytes4, address) external pure returns (bytes32[] memory, int256) {
+        return (new bytes32[](0), 0);
+    }
+
+    function deallocate(bytes memory, uint256, bytes4, address) external returns (bytes32[] memory, int256) {
+        require(msg.sender == address(vault));
+        vault.deallocate(address(targetAdapter), abi.encode(market), nestedAssets);
+        return (new bytes32[](0), 0);
+    }
+
+    function realAssets() external pure returns (uint256) {
+        return 0;
+    }
+}
+
+/// @notice Returns a value other than CALLBACK_SUCCESS.
 contract GarbageSubRatifier {
     function isRatified(Offer memory, bytes memory, address) external pure returns (bytes32) {
         return bytes32(uint256(1));
     }
 }
 
-contract EagerLossCallback {
+contract SaleCallback {
     struct Action {
         address target;
         bytes data;
@@ -71,8 +115,8 @@ contract EagerLossCallback {
 
     constructor(address midnight_, address token, address vault) {
         midnight = midnight_;
-        IERC20(token).approve(midnight_, type(uint256).max);
-        IERC20(token).approve(vault, type(uint256).max);
+        SafeERC20Lib.safeApprove(token, midnight_, type(uint256).max);
+        SafeERC20Lib.safeApprove(token, vault, type(uint256).max);
         IMidnight(midnight_).setIsAuthorized(msg.sender, true, address(this));
     }
 
@@ -103,60 +147,32 @@ contract EagerLossCallback {
     }
 }
 
-/// @dev Maker of a forceDeallocate buy offer that is also its own onBuy callback (and thus the payer). Runs a list of actions inside the callback; each action either must succeed (expectedRevert 0) or must revert with the given selector.
-contract ForceDeallocateBuyer {
-    struct Action {
-        address target;
-        bytes data;
-        bytes4 expectedRevert;
+/// @notice Loan token with a transferFrom hook. Once armed, its first transferFrom tries to buy credit in another market for a given buyer.
+contract HookedToken is ERC20Mock {
+    IMidnight internal immutable midnight;
+    bytes internal attackData;
+    bool public attackAttempted;
+    bytes4 public attackRevert;
+
+    constructor(address midnight_, address token) ERC20Mock(18) {
+        midnight = IMidnight(midnight_);
+        SafeERC20Lib.safeApprove(token, midnight_, type(uint256).max);
     }
 
-    address internal immutable midnight;
-    Action[] internal actions;
-    bool public called;
-
-    constructor(address midnight_) {
-        midnight = midnight_;
+    function setAttack(bytes memory data) external {
+        attackData = data;
     }
 
-    function push(address target, bytes memory data, bytes4 expectedRevert) external {
-        actions.push(Action(target, data, expectedRevert));
-    }
-
-    function exec(address target, bytes memory data) external returns (bytes memory result) {
-        bool success;
-        (success, result) = target.call(data);
-        if (!success) {
-            assembly ("memory-safe") {
-                revert(add(result, 32), mload(result))
+    function transferFrom(address from, address to, uint256 value) public override returns (bool) {
+        if (attackData.length > 0 && !attackAttempted) {
+            attackAttempted = true;
+            (Offer memory sellOffer, uint256 units, address buyer) = abi.decode(attackData, (Offer, uint256, address));
+            try midnight.take(sellOffer, "", units, buyer, address(0), address(0), "") {}
+            catch (bytes memory reason) {
+                attackRevert = bytes4(reason);
             }
         }
-    }
-
-    function onBuy(bytes32, Market memory, uint256, uint256, uint256, address buyer, bytes memory)
-        external
-        returns (bytes32)
-    {
-        require(msg.sender == midnight, "not midnight");
-        require(buyer == address(this), "not buyer");
-        // Nested takes with this contract as maker must not re-run the actions.
-        if (called) return CALLBACK_SUCCESS;
-        called = true;
-        for (uint256 i; i < actions.length; i++) {
-            Action storage action = actions[i];
-            (bool success, bytes memory result) = action.target.call(action.data);
-            if (action.expectedRevert == bytes4(0)) {
-                if (!success) {
-                    assembly ("memory-safe") {
-                        revert(add(result, 32), mload(result))
-                    }
-                }
-            } else {
-                require(!success, "expected callback action to revert");
-                require(result.length >= 4 && bytes4(result) == action.expectedRevert, "wrong callback revert");
-            }
-        }
-        return CALLBACK_SUCCESS;
+        return super.transferFrom(from, to, value);
     }
 }
 
@@ -167,11 +183,12 @@ contract MidnightAdapterTest is Test {
     IMidnight internal midnight;
     IMidnightAdapterFactory internal factory;
     IMidnightAdapter internal adapter;
-    MidnightAdapterPriceRatifierV1 internal priceRatifier;
+    IMidnightAdapterPriceRatifierV1 internal priceRatifier;
     VaultV2Mock internal parentVault;
     IVaultV2 internal realVault;
     IERC20 internal loanToken;
     IERC20 internal rewardToken;
+    uint256 internal loanTokenType;
     address internal owner;
     address internal curator;
     address internal signerAllocator;
@@ -205,18 +222,25 @@ contract MidnightAdapterTest is Test {
         midnight.enableLiquidationCursor(0.25e18);
         midnight.setFeeSetter(address(this));
 
-        loanToken = IERC20(address(new ERC20Mock(18)));
+        loanTokenType = vm.envOr("TOKEN_TYPE", uint256(0));
+        loanToken = newTokenOfType(loanTokenType, 18);
         rewardToken = IERC20(address(new ERC20Mock(18)));
 
         parentVault = new VaultV2Mock(address(loanToken), owner, curator, signerAllocator, address(0));
 
-        factory = new MidnightAdapterFactory(address(midnight), allDurations);
-        adapter = IMidnightAdapter(factory.createMidnightAdapter(address(parentVault)));
-        setShortfallParams(0.005e18, 1 days);
+        factory = new MidnightAdapterFactory(address(midnight));
+        adapter =
+            IMidnightAdapter(factory.createMidnightAdapter(address(parentVault), allDurations, address(0), bytes32(0)));
         disableDurationCaps(adapter);
         setUpMaxTtm(type(uint32).max);
+        // Sales below face value are blocked by default. Tests of the limit itself set it back.
+        setMaxNetSellRate(type(uint64).max);
+        // Sales with a shortfall are blocked by default. Tests of the limit itself set it back.
+        setShortfallAllowance(type(uint128).max);
 
-        priceRatifier = new MidnightAdapterPriceRatifierV1();
+        priceRatifier = IMidnightAdapterPriceRatifierV1(
+            deployCode("MidnightAdapterPriceRatifierV1.sol:MidnightAdapterPriceRatifierV1")
+        );
         addSubRatifier(adapter, address(priceRatifier));
 
         address collToken0 = address(new ERC20Mock(18));
@@ -261,7 +285,7 @@ contract MidnightAdapterTest is Test {
             tick: MAX_TICK,
             group: bytes32(0),
             callback: address(adapter),
-            callbackData: bytes(""),
+            callbackData: abi.encode(address(0), bytes("")),
             receiverIfMakerIsSeller: address(0),
             ratifier: address(adapter),
             reduceOnly: false,
@@ -277,7 +301,7 @@ contract MidnightAdapterTest is Test {
         IERC20(storedCollaterals[1].token).approve(address(midnight), type(uint256).max);
         deal(storedCollaterals[0].token, taker, 1_000e18);
         deal(storedCollaterals[1].token, taker, 1_000e18);
-        loanToken.approve(address(midnight), type(uint256).max);
+        SafeERC20Lib.safeApprove(address(loanToken), address(midnight), type(uint256).max);
         midnight.setIsAuthorized(address(this), true, taker);
         vm.stopPrank();
 
@@ -285,6 +309,11 @@ contract MidnightAdapterTest is Test {
         IERC20(storedCollaterals[1].token).approve(address(midnight), type(uint256).max);
         deal(storedCollaterals[0].token, address(this), 1_000_000e18);
         deal(storedCollaterals[1].token, address(this), 1_000_000e18);
+
+        // The test contract is the forceDeallocate caller: the adapter takes on its behalf and pulls the payment from it.
+        midnight.setIsAuthorized(address(adapter), true, address(this));
+        SafeERC20Lib.safeApprove(address(loanToken), address(adapter), type(uint256).max);
+        parentVault.setBalanceOf(address(this), 1);
 
         extraAssetsAdapter = new ExtraAssetsAdapter();
         address[] memory _adapters = new address[](2);
@@ -300,6 +329,7 @@ contract MidnightAdapterTest is Test {
         assertEq(adapter.realAssets(), 0, "realAssets");
         assertEq(adapter.marketIdsLength(), 0, "marketIdsLength");
         assertEq(adapter.MAX_MARKETS(), 250, "MAX_MARKETS");
+        assertEq(adapter.MAX_DURATIONS(), 8, "MAX_DURATIONS");
         skip(100);
         assertEq(adapter.realAssets(), 0, "realAssets after time passes");
     }
@@ -309,9 +339,12 @@ contract MidnightAdapterTest is Test {
     function testGetEmptyData(bytes32 marketId) public view {
         MarketData memory marketData = adapter.marketData(marketId);
         assertEq(marketData.netCredit, 0, "market netCredit");
-        assertEq(marketData.growth, 0, "growth");
+        assertEq(marketData.netRate, 0, "rate");
         assertEq(marketData.maturity, 0, "maturity");
         assertEq(marketData.index, 0, "index");
+        assertEq(midnight.lossFactor(marketId), 0, "no bad debt");
+        assertFalse(marketData.forceSellable, "forceSellable");
+        assertFalse(marketData.forceRemoved, "forceRemoved");
     }
 
     function testGetMarketData() public {
@@ -322,7 +355,7 @@ contract MidnightAdapterTest is Test {
 
         MarketData memory marketData = adapter.marketData(_marketId(second.market));
         assertEq(marketData.netCredit, second.maxUnits, "netCredit");
-        assertEq(marketData.growth, (second.maxUnits - paidAssets) * 1e18 / 7 days / second.maxUnits, "growth");
+        assertEq(marketData.netRate, (second.maxUnits - paidAssets) * 1e18 / (paidAssets * 7 days), "rate");
         assertEq(marketData.maturity, second.market.maturity, "maturity");
         assertEq(marketData.index, 1, "index");
 
@@ -349,6 +382,25 @@ contract MidnightAdapterTest is Test {
         vm.prank(curator);
         vm.expectRevert(IMidnightAdapterBase.DataAlreadyPending.selector);
         adapter.submit(data);
+    }
+
+    function testSubmitDataTooLong(bytes memory padding) public {
+        vm.assume(padding.length > 0);
+        bytes memory data =
+            bytes.concat(abi.encodeCall(IMidnightAdapterBase.increaseTimelock, (bytes4(0), 1 days)), padding);
+
+        vm.prank(curator);
+        vm.expectRevert(IMidnightAdapterBase.DataTooLong.selector);
+        adapter.submit(data);
+    }
+
+    function testSubmitMaxDataLength() public {
+        bytes memory data = abi.encodeCall(IMidnightAdapterBase.increaseTimelock, (bytes4(0), 1 days));
+        assertEq(data.length, 68, "length");
+
+        vm.prank(curator);
+        adapter.submit(data);
+        assertEq(adapter.executableAt(data), block.timestamp, "executableAt");
     }
 
     function testRevoke(address caller) public {
@@ -417,7 +469,7 @@ contract MidnightAdapterTest is Test {
         bytes memory decreaseData = abi.encodeCall(IMidnightAdapterBase.decreaseTimelock, (selector, newDuration));
         vm.prank(curator);
         adapter.submit(decreaseData);
-        assertEq(adapter.executableAt(decreaseData), block.timestamp + oldDuration, "decrease delay");
+        assertEq(adapter.executableAt(decreaseData), vm.getBlockTimestamp() + oldDuration, "decrease delay");
         skip(oldDuration);
         vm.expectEmit(address(adapter));
         emit IMidnightAdapterBase.Accept(IMidnightAdapterBase.decreaseTimelock.selector, decreaseData);
@@ -489,103 +541,982 @@ contract MidnightAdapterTest is Test {
         adapter.setSkimRecipient(recipient);
     }
 
-    /* MAX SELL RATE */
-
-    function testMaxSellRateDefault(bytes32 collateralParamsHash) public view {
-        assertEq(adapter.maxSellRate(collateralParamsHash), 0);
-    }
-
-    function testSetMaxSellRateAuthorized(uint256 oldMaxSellRate, uint256 newMaxSellRate) public {
-        bytes32 collateralParamsHash = keccak256(abi.encode(storedOffer.market.collateralParams));
-        vm.prank(curator);
-        adapter.setMaxSellRate(collateralParamsHash, oldMaxSellRate);
+    function testMinNetBuyRateDirections(uint128 low, uint128 high) public {
+        if (low > high) (low, high) = (high, low);
+        setMinNetBuyRate(low);
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.SetMaxSellRate(curator, collateralParamsHash, newMaxSellRate);
+        emit IMidnightAdapterBase.IncreaseMinNetBuyRate(high);
         vm.prank(curator);
-        adapter.setMaxSellRate(collateralParamsHash, newMaxSellRate);
-        assertEq(adapter.maxSellRate(collateralParamsHash), newMaxSellRate, "maximum updated immediately");
+        adapter.increaseMinNetBuyRate(high);
+        assertEq(adapter.minNetBuyRate(), high);
+        vm.prank(curator);
+        adapter.increaseMinNetBuyRate(high);
+        bytes memory data = abi.encodeCall(IMidnightAdapterBase.decreaseMinNetBuyRate, (low));
+        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+        vm.prank(curator);
+        adapter.decreaseMinNetBuyRate(low);
+        submitTimelock(IMidnightAdapterBase.decreaseMinNetBuyRate.selector, 1 days);
+        vm.prank(curator);
+        adapter.submit(data);
+        vm.expectRevert(IMidnightAdapterBase.TimelockNotExpired.selector);
+        adapter.decreaseMinNetBuyRate(low);
+        skip(1 days);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.Accept(IMidnightAdapterBase.decreaseMinNetBuyRate.selector, data);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.DecreaseMinNetBuyRate(low);
+        adapter.decreaseMinNetBuyRate(low);
+        assertEq(adapter.minNetBuyRate(), low);
     }
 
-    function testSetMaxSellRateNotAuthorized(address caller, bool sentinel) public {
+    function testMinNetBuyRateMonotonic() public {
+        setMinNetBuyRate(1);
+        vm.prank(curator);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.decreaseMinNetBuyRate, (2)));
+        vm.expectRevert(IMidnightAdapterBase.MinNetBuyRateTooHigh.selector);
+        adapter.decreaseMinNetBuyRate(2);
+        vm.expectRevert(IMidnightAdapterBase.MinNetBuyRateTooLow.selector);
+        vm.prank(curator);
+        adapter.increaseMinNetBuyRate(0);
+    }
+
+    function testMinNetBuyRateNotAuthorized(address caller, bool sentinel) public {
         vm.assume(caller != curator);
         if (sentinel) {
             stdstore.target(address(parentVault)).sig("isSentinel(address)").with_key(caller).checked_write(true);
         }
+        setMinNetBuyRate(1);
         vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
         vm.prank(caller);
-        adapter.setMaxSellRate(bytes32(0), 1e18);
+        adapter.increaseMinNetBuyRate(2);
+        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        vm.prank(caller);
+        adapter.increaseMinNetBuyRate(1);
+        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+        vm.prank(caller);
+        adapter.decreaseMinNetBuyRate(0);
+        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        vm.prank(caller);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.decreaseMinNetBuyRate, (1)));
     }
 
-    function testSetMaxSellRateCanIncreaseDecreaseAndClear() public {
-        bytes32 collateralParamsHash = keccak256(abi.encode(storedOffer.market.collateralParams));
-        setMaxSellRate(storedOffer.market, 0.5e18);
-        assertEq(adapter.maxSellRate(collateralParamsHash), 0.5e18);
+    function testMinNetBuyRateOverflow() public {
+        vm.expectRevert(ErrorsLib.CastOverflow.selector);
+        vm.prank(curator);
+        adapter.increaseMinNetBuyRate(uint256(type(uint128).max) + 1);
+    }
 
-        setMaxSellRate(storedOffer.market, 0.4e18);
-        assertEq(adapter.maxSellRate(collateralParamsHash), 0.4e18);
+    function testShortfallAllowanceDirections(uint128 low, uint128 high) public {
+        if (low > high) (low, high) = (high, low);
+        uint256 delta = high - low;
+        setShortfallAllowance(high);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.DecreaseShortfallAllowance(low);
+        vm.prank(curator);
+        adapter.decreaseShortfallAllowance(delta);
+        assertEq(adapter.shortfallAllowance(), low);
+        vm.prank(curator);
+        adapter.decreaseShortfallAllowance(0);
+        bytes memory data = abi.encodeCall(IMidnightAdapterBase.increaseShortfallAllowance, (delta));
+        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+        vm.prank(curator);
+        adapter.increaseShortfallAllowance(delta);
+        submitTimelock(IMidnightAdapterBase.increaseShortfallAllowance.selector, 1 days);
+        vm.prank(curator);
+        adapter.submit(data);
+        vm.expectRevert(IMidnightAdapterBase.TimelockNotExpired.selector);
+        adapter.increaseShortfallAllowance(delta);
+        skip(1 days);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.Accept(IMidnightAdapterBase.increaseShortfallAllowance.selector, data);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.IncreaseShortfallAllowance(high);
+        adapter.increaseShortfallAllowance(delta);
+        assertEq(adapter.shortfallAllowance(), high);
+    }
 
-        setMaxSellRate(storedOffer.market, 0.6e18);
-        assertEq(adapter.maxSellRate(collateralParamsHash), 0.6e18);
+    function testDecreaseShortfallAllowanceFloorsAtZero() public {
+        setShortfallAllowance(1);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.DecreaseShortfallAllowance(0);
+        vm.prank(curator);
+        adapter.decreaseShortfallAllowance(2);
+        assertEq(adapter.shortfallAllowance(), 0);
+    }
 
-        setMaxSellRate(storedOffer.market, 0);
-        assertEq(adapter.maxSellRate(collateralParamsHash), 0);
+    function testShortfallAllowanceNotAuthorized(address caller, bool sentinel) public {
+        vm.assume(caller != curator);
+        if (sentinel) {
+            stdstore.target(address(parentVault)).sig("isSentinel(address)").with_key(caller).checked_write(true);
+        }
+        setShortfallAllowance(1);
+        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        vm.prank(caller);
+        adapter.decreaseShortfallAllowance(0);
+        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        vm.prank(caller);
+        adapter.decreaseShortfallAllowance(1);
+        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+        vm.prank(caller);
+        adapter.increaseShortfallAllowance(2);
+        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        vm.prank(caller);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseShortfallAllowance, (1)));
+    }
+
+    function testShortfallAllowanceOverflow() public {
+        vm.prank(curator);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseShortfallAllowance, (1)));
+        vm.expectRevert(ErrorsLib.CastOverflow.selector);
+        adapter.increaseShortfallAllowance(1);
+    }
+
+    function testMaxNetSellRateDirections(uint128 low, uint128 high) public {
+        if (low > high) (low, high) = (high, low);
+        setMaxNetSellRate(high);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.DecreaseMaxNetSellRate(low);
+        vm.prank(curator);
+        adapter.decreaseMaxNetSellRate(low);
+        assertEq(adapter.maxNetSellRate(), low);
+        vm.prank(curator);
+        adapter.decreaseMaxNetSellRate(low);
+        bytes memory data = abi.encodeCall(IMidnightAdapterBase.increaseMaxNetSellRate, (high));
+        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+        vm.prank(curator);
+        adapter.increaseMaxNetSellRate(high);
+        submitTimelock(IMidnightAdapterBase.increaseMaxNetSellRate.selector, 1 days);
+        vm.prank(curator);
+        adapter.submit(data);
+        vm.expectRevert(IMidnightAdapterBase.TimelockNotExpired.selector);
+        adapter.increaseMaxNetSellRate(high);
+        skip(1 days);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.Accept(IMidnightAdapterBase.increaseMaxNetSellRate.selector, data);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.IncreaseMaxNetSellRate(high);
+        adapter.increaseMaxNetSellRate(high);
+        assertEq(adapter.maxNetSellRate(), high);
+    }
+
+    function testMaxNetSellRateMonotonic() public {
+        setMaxNetSellRate(1);
+        vm.prank(curator);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseMaxNetSellRate, (0)));
+        vm.expectRevert(IMidnightAdapterBase.MaxNetSellRateTooLow.selector);
+        adapter.increaseMaxNetSellRate(0);
+        vm.expectRevert(IMidnightAdapterBase.MaxNetSellRateTooHigh.selector);
+        vm.prank(curator);
+        adapter.decreaseMaxNetSellRate(2);
+    }
+
+    function testMaxNetSellRateNotAuthorized(address caller, bool sentinel) public {
+        vm.assume(caller != curator);
+        if (sentinel) {
+            stdstore.target(address(parentVault)).sig("isSentinel(address)").with_key(caller).checked_write(true);
+        }
+        setMaxNetSellRate(1);
+        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        vm.prank(caller);
+        adapter.decreaseMaxNetSellRate(0);
+        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        vm.prank(caller);
+        adapter.decreaseMaxNetSellRate(1);
+        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+        vm.prank(caller);
+        adapter.increaseMaxNetSellRate(2);
+        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        vm.prank(caller);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseMaxNetSellRate, (1)));
+    }
+
+    function testMaxNetSellRateOverflow() public {
+        vm.prank(curator);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseMaxNetSellRate, (uint256(type(uint128).max) + 1)));
+        vm.expectRevert(ErrorsLib.CastOverflow.selector);
+
+        adapter.increaseMaxNetSellRate(uint256(type(uint128).max) + 1);
+    }
+
+    function testMinForceSellPriceDirections(uint256 low, uint256 high, bytes32 marketId) public {
+        if (low > high) (low, high) = (high, low);
+        setMinForceSellPrice(marketId, low);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.SetMinForceSellPrice(marketId, high);
+        vm.prank(curator);
+        adapter.setMinForceSellPrice(marketId, high);
+        assertEq(adapter.marketData(marketId).minForceSellPrice, high);
+        vm.prank(curator);
+        adapter.setMinForceSellPrice(marketId, high);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.SetMinForceSellPrice(marketId, low);
+        vm.prank(curator);
+        adapter.setMinForceSellPrice(marketId, low);
+        assertEq(adapter.marketData(marketId).minForceSellPrice, low);
+    }
+
+    function testMinForceSellPriceNotAuthorized(address caller, bool sentinel, bytes32 marketId) public {
+        vm.assume(caller != curator);
+        if (sentinel) {
+            stdstore.target(address(parentVault)).sig("isSentinel(address)").with_key(caller).checked_write(true);
+        }
+        setMinForceSellPrice(marketId, 1);
+        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        vm.prank(caller);
+        adapter.setMinForceSellPrice(marketId, 2);
+        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        vm.prank(caller);
+        adapter.setMinForceSellPrice(marketId, 1);
+        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        vm.prank(caller);
+        adapter.setMinForceSellPrice(marketId, 0);
+    }
+
+    /* MULTICALL */
+
+    function testMulticall(uint128 allowanceDecrease, uint128 newMaxNetSellRate) public {
+        setMaxNetSellRate(type(uint128).max);
+        bytes[] memory data = new bytes[](2);
+        data[0] = abi.encodeCall(IMidnightAdapterBase.decreaseShortfallAllowance, (allowanceDecrease));
+        data[1] = abi.encodeCall(IMidnightAdapterBase.decreaseMaxNetSellRate, (newMaxNetSellRate));
+
+        vm.prank(curator);
+        adapter.multicall(data);
+
+        assertEq(adapter.shortfallAllowance(), type(uint128).max - allowanceDecrease, "wrong shortfallAllowance");
+        assertEq(adapter.maxNetSellRate(), newMaxNetSellRate, "wrong maxNetSellRate");
+    }
+
+    function testMulticallFailing() public {
+        bytes[] memory data = new bytes[](2);
+        data[0] = abi.encodeCall(IMidnightAdapterBase.decreaseShortfallAllowance, (1));
+        data[1] = abi.encodeCall(IMidnightAdapterBase.increaseMinNetBuyRate, (uint256(type(uint128).max) + 1));
+        vm.prank(curator);
+        vm.expectRevert(ErrorsLib.CastOverflow.selector);
+        adapter.multicall(data);
+    }
+
+    function testMulticallEmpty() public {
+        vm.prank(curator);
+        adapter.multicall(new bytes[](0));
+    }
+
+    function testMulticallTimelocked() public {
+        bytes[] memory data = new bytes[](2);
+        data[0] = abi.encodeCall(
+            IMidnightAdapterBase.submit, (abi.encodeCall(IMidnightAdapterBase.setSkimRecipient, (recipient)))
+        );
+        data[1] = abi.encodeCall(IMidnightAdapterBase.setSkimRecipient, (recipient));
+        vm.prank(curator);
+        adapter.multicall(data);
+        assertEq(adapter.skimRecipient(), recipient, "timelocked() reads the inner calldata");
+    }
+
+    function testMulticallAllocator(address subRatifier, bytes32 group) public {
+        bytes[] memory data = new bytes[](2);
+        data[0] = abi.encodeCall(IMidnightAdapterBase.setIsSubRatifier, (subRatifier, true));
+        data[1] = abi.encodeCall(IMidnightAdapterBase.setConsumed, (group, uint128(1)));
+        vm.prank(signerAllocator);
+        adapter.multicall(data);
+        assertTrue(adapter.isSubRatifier(subRatifier), "msg.sender preserved");
+        assertEq(midnight.consumed(address(adapter), group), 1, "consumed");
+    }
+
+    /* SHORTFALL ALLOWANCE */
+
+    function testShortfallAllowanceBlocksShortfallSale() public {
+        Offer memory offer = buy(30 days, 100e18, MAX_TICK / 2);
+        skip(1 days);
+        bytes32 marketId = _marketId(offer.market);
+        uint256 netCredit = adapter.marketData(marketId).netCredit;
+        uint256 tick = TickLib.priceToTick(0.45e18, DEFAULT_TICK_SPACING);
+
+        uint256 snapshot = vm.snapshotState();
+        sellUnits(offer.market, 10e18, tick);
+        uint256 shortfall = type(uint128).max - adapter.shortfallAllowance();
+        assertGt(shortfall, 0, "sale has a shortfall");
+        vm.revertToState(snapshot);
+
+        setShortfallAllowance(0);
+        vm.expectRevert(IMidnightAdapterBase.ShortfallAllowanceExceeded.selector);
+        sellUnits(offer.market, 10e18, tick);
+        assertEq(adapter.marketData(marketId).netCredit, netCredit, "shortfall sale rejected");
+
+        setShortfallAllowance(shortfall - 1);
+        vm.expectRevert(IMidnightAdapterBase.ShortfallAllowanceExceeded.selector);
+        sellUnits(offer.market, 10e18, tick);
+
+        setShortfallAllowance(shortfall + 1);
+        uint256 allowanceIncrease = shortfall * 2;
+        vm.prank(curator);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseShortfallAllowance, (allowanceIncrease)));
+        sellUnits(offer.market, 10e18, tick);
+        assertEq(adapter.marketData(marketId).netCredit, netCredit - 10e18, "shortfall sale accepted");
+        assertEq(adapter.shortfallAllowance(), 1, "shortfall consumed");
+
+        vm.expectRevert(IMidnightAdapterBase.ShortfallAllowanceExceeded.selector);
+        sellUnits(offer.market, 10e18, tick);
+
+        adapter.increaseShortfallAllowance(allowanceIncrease);
+        assertEq(adapter.shortfallAllowance(), 1 + allowanceIncrease, "increase does not restore consumed allowance");
+    }
+
+    /* FORCE SELLABLE. */
+
+    function testSetForceSellableNotTimelocked(address caller, bytes32 marketId) public {
+        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+        vm.prank(caller);
+        adapter.setForceSellable(marketId);
+    }
+
+    function testUnsetForceSellable(address caller, bytes32 marketId, bool sentinel) public {
+        vm.assume(caller != curator && !parentVault.isSentinel(caller));
+        setForceSellable(marketId);
+
+        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        vm.prank(caller);
+        adapter.unsetForceSellable(marketId);
+        assertTrue(adapter.marketData(marketId).forceSellable, "unauthorized caller cannot disable");
+
+        address authorizedCaller = curator;
+        if (sentinel) {
+            authorizedCaller = makeAddr("forceSellableSentinel");
+            stdstore.target(address(parentVault))
+                .sig("isSentinel(address)")
+                .with_key(authorizedCaller)
+                .checked_write(true);
+        }
+
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.UnsetForceSellable(authorizedCaller, marketId);
+        vm.recordLogs();
+        vm.prank(authorizedCaller);
+        adapter.unsetForceSellable(marketId);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1, "no Accept event");
+        assertFalse(adapter.marketData(marketId).forceSellable, "setting updated");
+    }
+
+    function testUnsetForceSellableWhenAbdicated(bytes32 marketId) public {
+        setForceSellable(marketId);
+
+        bytes memory data = abi.encodeCall(IMidnightAdapterBase.setForceSellable, (marketId));
+        vm.prank(curator);
+        adapter.submit(data);
+
+        bytes4 selector = IMidnightAdapterBase.setForceSellable.selector;
+        vm.prank(curator);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.abdicate, (selector)));
+        adapter.abdicate(selector);
+
+        unsetForceSellable(marketId);
+        assertFalse(adapter.marketData(marketId).forceSellable, "curator can disable");
+
+        vm.expectRevert(IMidnightAdapterBase.Abdicated.selector);
+        adapter.setForceSellable(marketId);
+    }
+
+    function testSetForceSellableRevokedOrAbdicated(bytes32 marketId, bool abdicate_) public {
+        bytes memory data = abi.encodeCall(IMidnightAdapterBase.setForceSellable, (marketId));
+        vm.prank(curator);
+        adapter.submit(data);
+
+        if (abdicate_) {
+            bytes4 selector = IMidnightAdapterBase.setForceSellable.selector;
+            vm.prank(curator);
+            adapter.submit(abi.encodeCall(IMidnightAdapterBase.abdicate, (selector)));
+            adapter.abdicate(selector);
+            vm.expectRevert(IMidnightAdapterBase.Abdicated.selector);
+        } else {
+            vm.prank(curator);
+            adapter.revoke(data);
+            vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+        }
+        adapter.setForceSellable(marketId);
+        assertFalse(adapter.marketData(marketId).forceSellable);
+    }
+
+    function testForceSellablePreservesMarketData(bool newForceSellable, uint256 newMinForceSellPrice) public {
+        Offer memory first = buy(1 days, 1e18);
+        Offer memory second = buy(7 days, 1e18, discountTick);
+        bytes32 marketId = _marketId(second.market);
+        setMinForceSellPrice(marketId, newMinForceSellPrice);
+        MarketData memory before = adapter.marketData(marketId);
+
+        setForceSellable(marketId);
+        if (!newForceSellable) unsetForceSellable(marketId);
+        MarketData memory after_ = adapter.marketData(marketId);
+        assertEq(after_.netCredit, before.netCredit, "netCredit unchanged");
+        assertEq(after_.netRate, before.netRate, "rate unchanged");
+        assertEq(after_.maturity, before.maturity, "maturity unchanged");
+        assertEq(after_.index, before.index, "index unchanged");
+        assertEq(after_.forceSellable, newForceSellable, "setting updated");
+
+        sell(first.market, 1e18);
+        assertEq(adapter.marketData(marketId).index, 0, "updated index");
+        assertEq(adapter.marketData(marketId).forceSellable, newForceSellable, "setting unchanged");
+        assertEq(adapter.marketData(marketId).minForceSellPrice, newMinForceSellPrice, "min price unchanged");
+    }
+
+    function testForceRemoveNotSubmitted(address caller, bytes32 marketId) public {
+        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+        vm.prank(caller);
+        adapter.forceRemove(marketId);
+    }
+
+    function testForceRemoveRequiresOwnApproval() public {
+        Offer memory offer = buy(7 days, 1e18);
+        bytes32 marketId = _marketId(offer.market);
+        setForceSellable(marketId);
+        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+        vm.prank(curator);
+        adapter.forceRemove(marketId);
+    }
+
+    function testForceRemoveTimelock(address caller) public {
+        Offer memory offer = buy(7 days, 1e18);
+        bytes32 marketId = _marketId(offer.market);
+        submitTimelock(IMidnightAdapterBase.forceRemove.selector, 1 days);
+        bytes memory data = abi.encodeCall(IMidnightAdapterBase.forceRemove, (marketId));
+        assertEq(data.length, 36, "calldata fits submit limit");
+        vm.prank(curator);
+        adapter.submit(data);
+
+        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+        adapter.forceRemove(bytes32(uint256(marketId) ^ 1));
+        vm.expectRevert(IMidnightAdapterBase.TimelockNotExpired.selector);
+        adapter.forceRemove(marketId);
+        skip(1 days);
+        vm.prank(caller);
+        adapter.forceRemove(marketId);
+
+        assertTrue(adapter.marketData(marketId).forceRemoved, "removed after delay");
+        assertEq(adapter.executableAt(data), 0, "approval consumed");
+        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+        adapter.forceRemove(marketId);
+    }
+
+    function testForceRemoveRevoked(bool sentinel) public {
+        Offer memory offer = buy(7 days, 1e18);
+        bytes32 marketId = _marketId(offer.market);
+        bytes memory data = abi.encodeCall(IMidnightAdapterBase.forceRemove, (marketId));
+        vm.prank(curator);
+        adapter.submit(data);
+        address revoker = sentinel ? makeAddr("sentinel") : curator;
+        if (sentinel) {
+            stdstore.target(address(parentVault)).sig("isSentinel(address)").with_key(revoker).checked_write(true);
+        }
+        vm.prank(revoker);
+        adapter.revoke(data);
+
+        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
+        adapter.forceRemove(marketId);
+        assertFalse(adapter.marketData(marketId).forceRemoved, "not removed");
+    }
+
+    function testForceRemoveAbdicated() public {
+        Offer memory offer = buy(7 days, 1e18);
+        bytes32 marketId = _marketId(offer.market);
+        vm.startPrank(curator);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.forceRemove, (marketId)));
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.abdicate, (IMidnightAdapterBase.forceRemove.selector)));
+        vm.stopPrank();
+        adapter.abdicate(IMidnightAdapterBase.forceRemove.selector);
+
+        vm.expectRevert(IMidnightAdapterBase.Abdicated.selector);
+        adapter.forceRemove(marketId);
+        assertFalse(adapter.marketData(marketId).forceRemoved, "not removed");
+    }
+
+    function testForceRemove() public {
+        Offer memory first = buy(1 days, 1e18);
+        Offer memory second = buy(7 days, 2e18);
+        bytes32 marketId = _marketId(first.market);
+        uint128 creditBefore = midnight.credit(marketId, address(adapter));
+        uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
+        uint256 allocationBefore = parentVault.allocation(adapter.adapterId());
+        vm.prank(curator);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.forceRemove, (marketId)));
+
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.ForceRemove(marketId, 1e18);
+        adapter.forceRemove(marketId);
+
+        MarketData memory data = adapter.marketData(marketId);
+        assertEq(data.netCredit, 0, "written off");
+        assertEq(data.netRate, 0, "rate reset");
+        assertEq(data.maturity, 0, "maturity reset");
+        assertFalse(data.forceSellable, "force sellable not required");
+        assertTrue(data.forceRemoved, "force removed");
+        assertEq(adapter.marketIdsLength(), 1, "one market remains");
+        assertEq(adapter.marketIds(0), _marketId(second.market), "remaining market");
+        assertEq(adapter.marketData(_marketId(second.market)).index, 0, "remaining market index");
+        assertEq(midnight.credit(marketId, address(adapter)), creditBefore, "Midnight credit unchanged");
+        assertEq(loanToken.balanceOf(address(parentVault)), vaultBalanceBefore, "vault balance unchanged");
+        assertEq(parentVault.allocation(adapter.adapterId()), allocationBefore - 1e18, "allocation written off");
+        bytes32[] memory ids = adapter.ids(first.market);
+        for (uint256 i; i < ids.length; i++) {
+            assertEq(parentVault.allocation(ids[i]), allocationBefore - 1e18, "cap allocation written off");
+        }
+
+        vm.expectRevert(IMidnightAdapterBase.ForceRemoved.selector);
+        withdrawToVault(first.market, 0);
+    }
+
+    function testForceRemoveLastMarket() public {
+        Offer memory offer = buy(7 days, 1e18);
+        forceRemove(_marketId(offer.market));
+        assertEq(adapter.marketIdsLength(), 0, "no tracked markets");
+        assertEq(adapter.realAssets(), 0, "written off");
+        assertEq(parentVault.allocation(adapter.adapterId()), 0, "allocation cleared");
+    }
+
+    /// forge-config: default.isolate = true
+    function testForceRemoveAfterFullExitRealVault() public {
+        setUpRealVault();
+        Offer memory offer = buyOnRealVault(7 days, 1e18);
+        bytes32 marketId = _marketId(offer.market);
+        vm.prank(curator);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.forceRemove, (marketId)));
+        skip(7 days);
+        deal(address(loanToken), address(this), 1e18);
+        forceDeallocateOnRealVault(offer.market, 1e18);
+        assertEq(adapter.marketData(marketId).netCredit, 0, "fully exited");
+
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.ForceRemove(marketId, 0);
+        adapter.forceRemove(marketId);
+
+        assertTrue(adapter.marketData(marketId).forceRemoved, "force removed");
+        assertEq(realVault.allocation(adapter.adapterId()), 0, "allocation unchanged");
+    }
+
+    function testForceRemoveRealVaultWithSentinelAfterAllocatorRevocation() public {
+        setUpRealVault();
+        Offer memory offer = buyOnRealVault(7 days, 1e18);
+        bytes32 marketId = _marketId(offer.market);
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.setIsAllocator, (address(adapter), false)));
+        bytes memory data = abi.encodeCall(IMidnightAdapterBase.forceRemove, (marketId));
+        vm.prank(curator);
+        adapter.submit(data);
+
+        vm.expectRevert(ErrorsLib.Unauthorized.selector);
+        adapter.forceRemove(marketId);
+        assertFalse(adapter.marketData(marketId).forceRemoved, "failed removal rolled back");
+        assertEq(adapter.marketData(marketId).netCredit, 1e18, "credit retained");
+        assertGt(adapter.executableAt(data), 0, "approval retained");
+
+        vm.prank(owner);
+        realVault.setIsSentinel(address(adapter), true);
+        adapter.forceRemove(marketId);
+
+        assertFalse(realVault.isAllocator(address(adapter)), "allocator not restored");
+        assertTrue(adapter.marketData(marketId).forceRemoved, "force removed");
+        assertEq(adapter.marketIdsLength(), 0, "no tracked markets");
+        assertEq(adapter.realAssets(), 0, "written off");
+        bytes32[] memory ids = adapter.ids(offer.market);
+        for (uint256 i; i < ids.length; i++) {
+            assertEq(realVault.allocation(ids[i]), 0, "cap allocation cleared");
+        }
+        assertEq(midnight.credit(marketId, address(adapter)), 1e18, "Midnight credit unchanged");
+        assertEq(loanToken.balanceOf(address(realVault)), 9e18, "vault balance unchanged");
+    }
+
+    function testForceRemovePreventsBuy(bool zeroCredit) public {
+        Offer memory offer = buy(7 days, 1e18);
+        bytes32 marketId = _marketId(offer.market);
+        setForceSellable(marketId);
+        forceRemove(marketId);
+        unsetForceSellable(marketId);
+        if (zeroCredit) setMidnightCredit(marketId, address(adapter), 0);
+
+        offer.group = bytes32("removed buy");
+        midnight.supplyCollateral(offer.market, 0, 1e18, taker);
+        midnight.supplyCollateral(offer.market, 1, 1e18, taker);
+        vm.expectRevert(IMidnightAdapterBase.ForceRemoved.selector);
+        take(offer);
+
+        assertTrue(adapter.marketData(marketId).forceRemoved, "removal is permanent");
+        assertEq(adapter.marketIdsLength(), 0, "market not reinserted");
+    }
+
+    function testForceRemovePreventsSell(bool forceDeallocation) public {
+        Offer memory offer = buy(7 days, 1e18);
+        setForceSellable(_marketId(offer.market));
+        forceRemove(_marketId(offer.market));
+
+        if (forceDeallocation) {
+            deal(address(loanToken), address(this), 0.5e18);
+            vm.expectRevert(IMidnightAdapterBase.ForceRemoved.selector);
+            forceDeallocate(offer.market, 0.5e18);
+        } else {
+            offer = makeSellOffer(offer.market, 0.5e18, MAX_TICK);
+            vm.expectRevert(IMidnightAdapterBase.ForceRemoved.selector);
+            take(offer);
+        }
+        assertEq(midnight.credit(_marketId(offer.market), address(adapter)), 1e18, "credit unchanged");
+    }
+
+    function testForceRemovedSaleRejectsBeforeShortfallAccounting() public {
+        Offer memory removed = buy(7 days, 1e18);
+        Offer memory remaining = buy(1 days, 1e18);
+        bytes32 marketId = _marketId(removed.market);
+        setForceSellable(marketId);
+        forceRemove(marketId);
+        unsetForceSellable(marketId);
+        setShortfallAllowance(1e18);
+
+        Offer memory offer = makeSellOffer(removed.market, 0.5e18, discountTick);
+        bytes memory data = ratify([offer], signerAllocator);
+        vm.mockCall(
+            address(midnight),
+            abi.encodeCall(IMidnight.liquidationLocked, (_marketId(remaining.market), address(adapter))),
+            abi.encode(true)
+        );
+        vm.expectRevert(IMidnightAdapterBase.ForceRemoved.selector);
+        vm.prank(taker);
+        midnight.take(offer, data, offer.maxUnits, taker, address(0), address(0), "");
+
+        assertEq(adapter.marketData(marketId).netCredit, 0, "written off");
+        assertEq(adapter.marketIdsLength(), 1, "remaining market retained");
+        assertEq(midnight.credit(marketId, address(adapter)), 1e18, "credit unchanged");
+    }
+
+    function testEmptyMarketIsNotForceRemoved() public {
+        Offer memory first = buy(1 days, 1e18);
+        Offer memory second = buy(7 days, 2e18);
+        sell(first.market, 1e18);
+
+        assertFalse(adapter.marketData(_marketId(first.market)).forceRemoved, "normal removal");
+        withdrawToVault(first.market, 0);
+        Offer memory zeroSale = makeSellOffer(first.market, 1e18, MAX_TICK);
+        bytes memory data = ratify([zeroSale], signerAllocator);
+        vm.prank(taker);
+        midnight.take(zeroSale, data, 0, taker, address(0), address(0), "");
+        assertEq(adapter.marketIdsLength(), 1, "remaining market retained");
+        assertEq(adapter.marketIds(0), _marketId(second.market), "remaining market");
+        assertEq(parentVault.allocation(adapter.adapterId()), 2e18, "allocation unchanged");
+
+        buyAdditionalCredit(first.market, 1e18);
+        assertEq(adapter.marketIdsLength(), 2, "market reinserted");
+    }
+
+    function testForceSellablePreventsBuys(bool takerBuy) public {
+        Offer memory offer = makeBuyOffer(30 days, 1e18, MAX_TICK);
+        bytes32 marketId = _marketId(offer.market);
+        bytes memory data;
+        if (takerBuy) {
+            offer = makeExternalOffer(offer.market, false, 1e18, MAX_TICK);
+        } else {
+            midnight.supplyCollateral(offer.market, 0, 1e18, taker);
+            midnight.supplyCollateral(offer.market, 1, 1e18, taker);
+            data = ratify([offer], signerAllocator);
+        }
+        uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
+        setForceSellable(marketId);
+
+        vm.expectRevert(IMidnightAdapterBase.UnauthorizedBuy.selector);
+        if (takerBuy) {
+            vm.prank(signerAllocator);
+            adapter.take(offer, "", offer.maxUnits, abi.encode(address(0), bytes("")));
+        } else {
+            this.takeWithAccrual(offer, data, taker, address(0));
+        }
+        assertEq(adapter.marketData(marketId).netCredit, 0, "buy rejected");
+        assertEq(loanToken.balanceOf(address(parentVault)), vaultBalanceBefore, "no assets spent");
+
+        Offer memory otherOffer = buy(7 days, 1e18);
+        assertEq(adapter.marketData(_marketId(otherOffer.market)).netCredit, 1e18, "other market unaffected");
+
+        unsetForceSellable(marketId);
+        if (takerBuy) {
+            vm.prank(signerAllocator);
+            adapter.take(offer, "", offer.maxUnits, abi.encode(address(0), bytes("")));
+        } else {
+            this.takeWithAccrual(offer, data, taker, address(0));
+        }
+        assertEq(adapter.marketData(marketId).netCredit, 1e18, "buy allowed after disabling");
+    }
+
+    function testForceSellableOverridesShortfallAllowance(bool takerSale) public {
+        Offer memory boughtOffer = buy(30 days, 1e18, discountTick);
+        bytes32 marketId = _marketId(boughtOffer.market);
+        uint256 netCredit = adapter.marketData(marketId).netCredit;
+        uint256 rate = adapter.marketData(marketId).netRate;
+
+        uint256 soldUnits = 0.5e18;
+        uint256 tick = TickLib.priceToTick(0.9e18, DEFAULT_TICK_SPACING);
+        Offer memory offer = takerSale
+            ? makeExternalOffer(boughtOffer.market, true, soldUnits, MAX_TICK)
+            : makeSellOffer(boughtOffer.market, soldUnits, tick);
+        offer.tick = tick;
+
+        setShortfallAllowance(0);
+
+        vm.expectRevert(IMidnightAdapterBase.ShortfallAllowanceExceeded.selector);
+        if (takerSale) {
+            vm.prank(signerAllocator);
+            adapter.take(offer, "", soldUnits, "");
+        } else {
+            take(offer);
+        }
+        assertEq(adapter.marketData(marketId).netCredit, netCredit, "netCredit unchanged after rejected sale");
+
+        setForceSellable(marketId);
+        uint256 proceeds = soldUnits.mulDivUp(TickLib.tickToPrice(tick), 1e18);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.Sell(marketId, proceeds, soldUnits, netCredit - soldUnits, 0, 0);
+        if (takerSale) {
+            vm.prank(signerAllocator);
+            adapter.take(offer, "", soldUnits, "");
+        } else {
+            take(offer);
+        }
+        assertEq(adapter.marketData(marketId).netCredit, netCredit - soldUnits, "position partially sold");
+        assertEq(adapter.marketData(marketId).netRate, rate, "rate unchanged");
+    }
+
+    function testForceSellableIsPerMarketAndCanBeDisabled() public {
+        Offer memory first = buy(2 days, 2e18);
+        Offer memory second = buy(1 days, 1e18);
+        bytes32 firstMarketId = _marketId(first.market);
+        bytes32 secondMarketId = _marketId(second.market);
+        setForceSellable(firstMarketId);
+
+        sellUnits(first.market, 1e18, MAX_TICK / 2);
+        vm.expectRevert(IMidnightAdapterBase.ShortfallTooHigh.selector);
+        sellUnits(second.market, 1e18, MAX_TICK / 2);
+        assertFalse(adapter.marketData(secondMarketId).forceSellable, "other market protected");
+        assertEq(adapter.marketData(secondMarketId).netCredit, 1e18);
+
+        unsetForceSellable(firstMarketId);
+        vm.expectRevert(IMidnightAdapterBase.ShortfallTooHigh.selector);
+        sellUnits(first.market, 1e18, MAX_TICK / 2);
+        assertFalse(adapter.marketData(firstMarketId).forceSellable, "override disabled");
+        assertEq(adapter.marketData(firstMarketId).netCredit, 1e18);
+
+        sellUnits(first.market, 1e18, MAX_TICK);
+        assertEq(adapter.marketData(firstMarketId).netCredit, 0, "par sale still allowed");
+    }
+
+    /* SALES BELOW AMORTIZED VALUE */
+
+    function testLossSaleLowersRate(uint256 elapsed, uint256 sold, uint256 price) public {
+        elapsed = bound(elapsed, 0, 20 days);
+        Offer memory offer = buyAtDiscount(30 days, 100e18);
+        bytes32 marketId = _marketId(offer.market);
+        skip(elapsed);
+        uint256 ttm = 30 days - elapsed;
+        uint256 rate = adapter.marketData(marketId).netRate;
+        uint256 tick = TickLib.priceToTick(bound(price, 0.5e18, 0.9e18), DEFAULT_TICK_SPACING);
+        uint256 maxSold = ((100e18 - adapter.realAssets()) * 1e18 - 2e18) / (1e18 - TickLib.tickToPrice(tick));
+        sold = bound(sold, 1, maxSold);
+        uint256 proceeds = sold.mulDivUp(TickLib.tickToPrice(tick), 1e18);
+        uint256 discount = 1e18 + rate * ttm;
+        uint256 assetsBefore = adapter.realAssets();
+        uint256 remainingValue = (100e18 - sold).mulDivDown(1e18, discount);
+        uint256 shortfall = (assetsBefore - remainingValue).zeroFloorSub(proceeds);
+        uint256 newAmortizedValue = remainingValue + shortfall;
+        uint256 newRate = shortfall == 0 ? rate : (100e18 - sold - newAmortizedValue) * 1e18 / (newAmortizedValue * ttm);
+        uint256 balanceBefore = loanToken.balanceOf(address(parentVault));
+
+        if (shortfall > 0) {
+            vm.expectEmit(address(adapter));
+            emit IMidnightAdapterBase.ReduceRate(marketId, newRate);
+        }
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.Sell(
+            marketId, proceeds, sold, 100e18 - sold, shortfall, type(uint128).max - shortfall
+        );
+        sellUnits(offer.market, sold, tick);
+
+        MarketData memory data = adapter.marketData(marketId);
+        assertEq(data.netCredit, 100e18 - sold);
+        assertEq(data.netRate, newRate, "rate decreases");
+        assertEq(loanToken.balanceOf(address(parentVault)), balanceBefore + proceeds);
+        assertGe(adapter.realAssets(), assetsBefore - proceeds, "amortized value decreases by the proceeds");
+        assertLe(adapter.realAssets() - (assetsBefore - proceeds), (100e18 - sold) * ttm / 1e18 + 1, "rounding");
+        skip(ttm);
+        assertEq(adapter.realAssets(), 100e18 - sold, "accrues to net credit at maturity");
+    }
+
+    function testLossSaleIgnoresMinNetBuyRate(uint256 elapsed, uint256 sold, uint256 price) public {
+        elapsed = bound(elapsed, 0, 20 days);
+        Offer memory offer = buyAtDiscount(30 days, 100e18);
+        bytes32 marketId = _marketId(offer.market);
+        skip(elapsed);
+        uint256 ttm = 30 days - elapsed;
+        uint256 rate = adapter.marketData(marketId).netRate;
+        setMinNetBuyRate(type(uint64).max);
+        uint256 tick = TickLib.priceToTick(bound(price, 0.5e18, 0.9e18), DEFAULT_TICK_SPACING);
+        uint256 maxSold = ((100e18 - adapter.realAssets()) * 1e18 - 2e18) / (1e18 - TickLib.tickToPrice(tick));
+        sold = bound(sold, 1, maxSold);
+        uint256 discount = 1e18 + rate * ttm;
+        uint256 remainingValue = (100e18 - sold).mulDivDown(1e18, discount);
+        uint256 proceeds = sold.mulDivUp(TickLib.tickToPrice(tick), 1e18);
+        uint256 shortfall = (adapter.realAssets() - remainingValue).zeroFloorSub(proceeds);
+        uint256 newAmortizedValue = remainingValue + shortfall;
+        bool remainingRateTooLow = newAmortizedValue > 100e18 - sold;
+        uint256 newRate = shortfall == 0
+            ? rate
+            : remainingRateTooLow ? 0 : (100e18 - sold - newAmortizedValue) * 1e18 / (newAmortizedValue * ttm);
+
+        if (remainingRateTooLow) {
+            vm.expectRevert(IMidnightAdapterBase.ShortfallTooHigh.selector);
+            sellUnits(offer.market, sold, tick);
+        } else {
+            sellUnits(offer.market, sold, tick);
+            assertEq(adapter.marketData(marketId).netRate, newRate, "rate decreases");
+        }
+    }
+
+    function testGainSaleIgnoresMinNetBuyRate() public {
+        Offer memory offer = buyAtDiscount(30 days, 100e18);
+        bytes32 marketId = _marketId(offer.market);
+        setMinNetBuyRate(type(uint64).max);
+        deal(address(loanToken), taker, 100e18);
+        uint256 rate = adapter.marketData(marketId).netRate;
+
+        sellUnits(offer.market, 1e18, MAX_TICK);
+
+        assertEq(adapter.marketData(marketId).netRate, rate, "rate unchanged");
+    }
+
+    function testGainSaleKeepsRate(uint256 elapsed, uint256 sold) public {
+        elapsed = bound(elapsed, 0, 30 days);
+        Offer memory offer = buyAtDiscount(30 days, 100e18);
+        bytes32 marketId = _marketId(offer.market);
+        skip(elapsed);
+        sold = bound(sold, 1, 100e18);
+        deal(address(loanToken), taker, 100e18);
+        uint256 rate = adapter.marketData(marketId).netRate;
+        uint256 newRate = sold == 100e18 ? 0 : rate;
+
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.Sell(marketId, sold, sold, 100e18 - sold, 0, type(uint128).max);
+        sellUnits(offer.market, sold, MAX_TICK);
+
+        assertEq(adapter.marketData(marketId).netRate, newRate, "rate unchanged");
+        assertEq(adapter.realAssets(), (100e18 - sold).mulDivDown(1e18, 1e18 + rate * (30 days - elapsed)));
+    }
+
+    function testSellAtBuyRateKeepsRate(uint256 elapsed, uint256 sold) public {
+        elapsed = bound(elapsed, 0, 30 days - 1);
+        Offer memory offer = buyAtDiscount(30 days, 100e18);
+        bytes32 marketId = _marketId(offer.market);
+        uint256 rate = adapter.marketData(marketId).netRate;
+        setMinNetBuyRate(rate);
+        skip(elapsed);
+        sold = bound(sold, 1, 100e18);
+        deal(address(loanToken), taker, 100e18);
+        // Lowest tick above the amortized value of one unit: the sale yields the purchase rate or less.
+        uint256 tick = TickLib.priceToTick(1e36 / (1e18 + rate * (30 days - elapsed)) + 1, DEFAULT_TICK_SPACING);
+
+        sellUnits(offer.market, sold, tick);
+
+        assertEq(adapter.marketData(marketId).netRate, sold == 100e18 ? 0 : rate, "rate unchanged");
+    }
+
+    function testLossSaleCanUseAllRemainingInterest() public {
+        Offer memory offer = buyAtDiscount(30 days, 100e18);
+        bytes32 marketId = _marketId(offer.market);
+        setMinNetBuyRate(0);
+        uint256 rate = adapter.marketData(marketId).netRate;
+        uint256 assetsBefore = adapter.realAssets();
+        uint256 low;
+        uint256 high = 100e18 - assetsBefore;
+        // Largest shortfall that the interest remaining after the sale can absorb.
+        while (high - low > 1) {
+            uint256 mid = (low + high) / 2;
+            uint256 units = 2 * mid.mulDivDown(1e18, 2 * (1e36 / (1e18 + rate * 30 days) - 0.5e18));
+            uint256 newAmortizedValue = assetsBefore - units / 2;
+            if (newAmortizedValue <= 100e18 - units) low = mid;
+            else high = mid;
+        }
+
+        vm.expectRevert(IMidnightAdapterBase.ShortfallTooHigh.selector);
+        this.sellWithShortfall(offer.market, low + 1);
+        this.sellWithShortfall(offer.market, low);
+        assertEq(adapter.marketData(marketId).netRate, 0, "all remaining interest is used");
+        assertEq(adapter.realAssets(), adapter.marketData(marketId).netCredit, "carried at par");
+        sellUnits(offer.market, 1e18, MAX_TICK);
+    }
+
+    function testParPurchaseCannotSellBelowPar(uint256 elapsed) public {
+        Offer memory offer = buy(30 days, 100e18);
+        elapsed = bound(elapsed, 0, 30 days);
+        skip(elapsed);
+        if (elapsed == 30 days) vm.expectRevert(IMidnightAdapterBase.NetSellRateTooHigh.selector);
+        else vm.expectRevert(IMidnightAdapterBase.ShortfallTooHigh.selector);
+        sellUnits(offer.market, 1e18, MAX_TICK - DEFAULT_TICK_SPACING);
+        sellUnits(offer.market, 1e18, MAX_TICK);
+        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 99e18);
+    }
+
+    function testLossSaleReducesOtherMarketRate() public {
+        Offer memory first = buyAtDiscount(30 days, 100e18);
+        Offer memory second = buyAtDiscount(31 days, 100e18);
+        bytes32 secondMarketId = _marketId(second.market);
+        uint256 secondRate = adapter.marketData(secondMarketId).netRate;
+        uint256 assetsBefore = adapter.realAssets();
+        uint256 balanceBefore = loanToken.balanceOf(address(parentVault));
+
+        this.sellWithShortfall(first.market, 1e18);
+        assertLt(adapter.marketData(secondMarketId).netRate, secondRate, "other market shares shortfall");
+        assertEq(adapter.marketData(secondMarketId).netCredit, 100e18);
+        uint256 proceeds = loanToken.balanceOf(address(parentVault)) - balanceBefore;
+        assertGe(adapter.realAssets() + proceeds, assetsBefore);
+    }
+
+    /// forge-config: default.isolate = true
+    function testLossSaleKeepsBacking() public {
+        Offer memory initial = freshPosition(TickLib.priceToTick(0.9e18, DEFAULT_TICK_SPACING));
+        uint256 backingBefore = backing();
+        this.sellWithShortfall(initial.market, 0.1e18);
+        assertGe(backing(), backingBefore, "loss is deferred");
+        assertLe(backing() - backingBefore, realVault.allocation(adapter.adapterId()) * 7 days / 1e18 + 2, "rounding");
+        assertEq(realVault.totalAssets(), 10e18);
+    }
+
+    function testBuyAfterLossSale() public {
+        Offer memory offer = buyAtDiscount(30 days, 100e18);
+        bytes32 marketId = _marketId(offer.market);
+        this.sellWithShortfall(offer.market, 1e18);
+        MarketData memory before = adapter.marketData(marketId);
+        uint256 assetsBefore = adapter.realAssets();
+
+        buyAdditionalCredit(offer.market, 50e18);
+
+        MarketData memory after_ = adapter.marketData(marketId);
+        assertEq(after_.netCredit, uint256(before.netCredit) + 50e18);
+        uint256 amortizedValue = uint256(before.netCredit).mulDivDown(1e18, 1e18 + before.netRate * 30 days) + 50e18;
+        assertEq(
+            after_.netRate, (after_.netCredit - amortizedValue) * 1e18 / (amortizedValue * 30 days), "rate is diluted"
+        );
+        assertGe(adapter.realAssets(), assetsBefore + 50e18, "purchase adds its cost");
     }
 
     /* MIN RATE */
 
-    function testSetMinBuyRateNotAuthorized(address caller, uint256 newMinBuyRate) public {
-        vm.assume(caller != curator);
-        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
-        vm.prank(caller);
-        adapter.setMinBuyRate(newMinBuyRate);
-    }
-
-    function testSetMinBuyRateAuthorized(uint256 oldMinBuyRate, uint256 newMinBuyRate) public {
-        oldMinBuyRate = bound(oldMinBuyRate, 0, type(uint64).max);
-        newMinBuyRate = bound(newMinBuyRate, 0, type(uint64).max);
-        vm.prank(curator);
-        adapter.setMinBuyRate(oldMinBuyRate);
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.SetMinBuyRate(newMinBuyRate);
-        vm.prank(curator);
-        adapter.setMinBuyRate(newMinBuyRate);
-        assertEq(adapter.minBuyRate(), newMinBuyRate, "minBuyRate");
-    }
-
-    function testSetMinBuyRateOverflow(uint256 newMinBuyRate) public {
-        newMinBuyRate = bound(newMinBuyRate, uint256(type(uint64).max) + 1, type(uint256).max);
-        vm.expectRevert(ErrorsLib.CastOverflow.selector);
-        vm.prank(curator);
-        adapter.setMinBuyRate(newMinBuyRate);
-    }
-
-    function testSetMinBuyRateDecrease(uint256 oldMinBuyRate, uint256 newMinBuyRate) public {
-        oldMinBuyRate = bound(oldMinBuyRate, 0, type(uint64).max);
-        newMinBuyRate = bound(newMinBuyRate, 0, oldMinBuyRate);
-        setMinBuyRate(oldMinBuyRate);
-        setMinBuyRate(newMinBuyRate);
-        assertEq(adapter.minBuyRate(), newMinBuyRate, "minBuyRate decreased");
-    }
-
-    function testMinBuyRateRejectsPreviouslyRatifiedZeroRateOffer() public {
+    function testMinNetBuyRateRejectsPreviouslyRatifiedZeroRateOffer() public {
         Offer memory offer = makeBuyOffer(30 days, 1e18, MAX_TICK);
         midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
         bytes memory data = ratify([offer], signerAllocator);
-        assertEq(adapter.minBuyRate(), 0, "default minBuyRate");
-        setMinBuyRate(1);
+        assertEq(adapter.minNetBuyRate(), 0, "default minNetBuyRate");
+        setMinNetBuyRate(1);
 
         vm.prank(taker);
-        vm.expectRevert(IMidnightAdapterBase.BuyRateTooLow.selector);
+        vm.expectRevert(IMidnightAdapterBase.NetBuyRateTooLow.selector);
         midnight.take(offer, data, offer.maxUnits, taker, taker, address(0), "");
         assertEq(adapter.realAssets(), 0, "failed buy leaves no assets");
         assertEq(midnight.consumed(address(adapter), offer.group), 0, "offer not consumed");
 
-        setMinBuyRate(0);
+        setMinNetBuyRate(0);
         take(offer);
         assertEq(adapter.marketData(_marketId(offer.market)).netCredit, offer.maxUnits, "zero rate accepted");
     }
 
-    function testMinBuyRateBoundary(uint256 duration, uint256 assets, uint256 continuousFee) public {
+    function testMinNetBuyRateBoundary(uint256 duration, uint256 assets, uint256 continuousFee) public {
         duration = bound(duration, 1, 365 days);
         assets = bound(assets, MIN_TEST_ASSETS, MAX_TEST_ASSETS);
         continuousFee = bound(continuousFee, 0, MAX_CONTINUOUS_FEE);
@@ -597,25 +1528,25 @@ contract MidnightAdapterTest is Test {
         uint256 pendingFee = uint256(offer.maxUnits).mulDivDown(continuousFee * duration, 1e18);
         uint256 netCredit = offer.maxUnits - pendingFee;
         uint256 rate = (netCredit - paidAssets) * 1e18 / (paidAssets * duration);
-        setMinBuyRate(rate + 1);
+        setMinNetBuyRate(rate + 1);
 
-        vm.expectRevert(IMidnightAdapterBase.BuyRateTooLow.selector);
+        vm.expectRevert(IMidnightAdapterBase.NetBuyRateTooLow.selector);
         take(offer);
 
-        setMinBuyRate(rate);
+        setMinNetBuyRate(rate);
         take(offer);
         assertEq(adapter.marketData(_marketId(offer.market)).netCredit, netCredit, "net rate accepted");
     }
 
-    function testMinBuyRateUsesRemainingDuration() public {
+    function testMinNetBuyRateUsesRemainingDuration() public {
         Offer memory offer = makeBuyOffer(30 days, 1e18, discountTick);
         offer.expiry = offer.market.maturity;
         midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
         uint256 paidAssets = uint256(offer.maxUnits).mulDivDown(TickLib.tickToPrice(offer.tick), 1e18);
         uint256 rate = (offer.maxUnits - paidAssets) * 1e18 / (paidAssets * 15 days);
-        setMinBuyRate(rate);
+        setMinNetBuyRate(rate);
 
-        vm.expectRevert(IMidnightAdapterBase.BuyRateTooLow.selector);
+        vm.expectRevert(IMidnightAdapterBase.NetBuyRateTooLow.selector);
         take(offer);
 
         skip(15 days);
@@ -623,53 +1554,95 @@ contract MidnightAdapterTest is Test {
         assertEq(adapter.marketData(_marketId(offer.market)).netCredit, offer.maxUnits, "remaining duration used");
     }
 
-    function testMinBuyRateZeroPaidAssets() public {
+    function testFirstBuyAtZeroPriceReverts() public {
+        // The division by zero comes from the market having no prior net credit.
         Offer memory offer = makeBuyOffer(30 days, 1e18, MAX_TICK);
         offer.tick = 0;
         midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
-        setMinBuyRate(type(uint64).max);
-        uint256 balanceBefore = loanToken.balanceOf(address(parentVault));
 
+        vm.expectRevert(stdError.divisionError);
         take(offer);
-
-        assertEq(loanToken.balanceOf(address(parentVault)), balanceBefore, "no assets paid");
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, offer.maxUnits, "free credit accepted");
     }
 
-    function testMinBuyRateAtMaturity() public {
-        setMinBuyRate(type(uint64).max);
-        Offer memory offer = buy(0, 1e18);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, offer.maxUnits, "matured credit accepted");
+    function testBuyNetRateAboveUint64Reverts() public {
+        uint256 tick = TickLib.priceToTick(0.01e18, DEFAULT_TICK_SPACING);
+        Offer memory offer = makeBuyOffer(1, 1e18, tick);
+        midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
+        midnight.supplyCollateral(offer.market, 1, offer.maxUnits, taker);
+
+        vm.expectRevert(ErrorsLib.CastOverflow.selector);
+        take(offer);
     }
 
-    function testMinBuyRateDoesNotRestrictSells() public {
-        Offer memory offer = buy(30 days, 1e18);
-        setMinBuyRate(type(uint64).max);
-        sell(offer.market, offer.maxUnits);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 0, "sell accepted");
+    function testBuyNetRateUint64Boundary(bool overflow) public {
+        Offer memory offer = makeBuyOffer(1, 1e18, MAX_TICK);
+        bytes32 marketId = _marketId(offer.market);
+        uint256 rate = uint256(type(uint64).max) + (overflow ? 1 : 0);
+        uint256 credit = 1e18 + rate;
+        setMidnightCredit(marketId, address(adapter), credit);
+
+        if (overflow) vm.expectRevert(ErrorsLib.CastOverflow.selector);
+        vm.prank(address(midnight));
+        adapter.onBuy(marketId, offer.market, 1e18, credit, 0, address(adapter), offer.callbackData);
+
+        assertEq(adapter.marketData(marketId).netRate, overflow ? 0 : rate, "checked rate");
+        assertEq(adapter.marketData(marketId).netCredit, overflow ? 0 : credit, "credit rolled back on overflow");
+    }
+
+    function testBuyNetRateOverflowReverts() public {
+        uint256 price = TickLib.tickToPrice(DEFAULT_TICK_SPACING);
+        assertGt(price, 0, "lowest nonzero price");
+        Offer memory offer = makeBuyOffer(1, 1e18, DEFAULT_TICK_SPACING);
+        offer.maxUnits = uint128(21e36 / price);
+        midnight.supplyCollateral(offer.market, 0, 1e18, taker);
+        midnight.supplyCollateral(offer.market, 1, 1e18, taker);
+
+        vm.expectRevert(ErrorsLib.CastOverflow.selector);
+        take(offer);
+    }
+
+    /// @dev A par buy is rejected even though the market's net rate after it would stay above minNetBuyRate.
+    function testMinNetBuyRateIsMarginal() public {
+        Offer memory offer = buyAtDiscount(30 days, 100e18);
+        bytes32 marketId = _marketId(offer.market);
+        uint256 amortizedValue =
+            uint256(100e18).mulDivDown(1e18, 1e18 + adapter.marketData(marketId).netRate * 30 days) + 50e18;
+        uint256 averageRate = (150e18 - amortizedValue) * 1e18 / (amortizedValue * 30 days);
+        Offer memory freeCredit = makeBuyOffer(30 days, 50e18, MAX_TICK);
+        freeCredit.group = bytes32(vm.randomUint());
+        midnight.supplyCollateral(offer.market, 0, 50e18, taker);
+        midnight.supplyCollateral(offer.market, 1, 50e18, taker);
+        setMinNetBuyRate(1);
+
+        vm.expectRevert(IMidnightAdapterBase.NetBuyRateTooLow.selector);
+        take(freeCredit);
+
+        setMinNetBuyRate(0);
+        take(freeCredit);
+        assertEq(adapter.marketData(marketId).netRate, averageRate, "average rate");
     }
 
     /// forge-config: default.isolate = true
-    function testMinBuyRateAllocatorTakeRealVault() public {
+    function testMinNetBuyRateAllocatorTakeRealVault() public {
         setUpRealVault();
         Market memory market = makeBuyOffer(7 days, 1e18, MAX_TICK).market;
         Offer memory offer = makeExternalOffer(market, false, 1e18, MAX_TICK);
-        setMinBuyRate(1);
+        setMinNetBuyRate(1);
 
         vm.prank(signerAllocator);
-        vm.expectRevert(IMidnightAdapterBase.BuyRateTooLow.selector);
-        adapter.take(offer, "", offer.maxUnits);
+        vm.expectRevert(IMidnightAdapterBase.NetBuyRateTooLow.selector);
+        adapter.take(offer, "", offer.maxUnits, abi.encode(address(0), bytes("")));
         assertEq(realVault.allocation(adapter.adapterId()), 0, "failed buy leaves no allocation");
         assertEq(loanToken.balanceOf(address(realVault)), 10e18, "failed buy leaves vault funds unchanged");
 
-        setMinBuyRate(0);
+        setMinNetBuyRate(0);
         vm.prank(signerAllocator);
-        adapter.take(offer, "", offer.maxUnits);
+        adapter.take(offer, "", offer.maxUnits, abi.encode(address(0), bytes("")));
         assertEq(realVault.allocation(adapter.adapterId()), 1e18, "buy accepted");
     }
 
     /// forge-config: default.isolate = true
-    function testMinBuyRateAllocatorTakeNetRate() public {
+    function testMinNetBuyRateAllocatorTakeNetRate() public {
         setUpRealVault();
         uint256 duration = 7 days;
         midnight.setDefaultContinuousFee(address(loanToken), MAX_CONTINUOUS_FEE);
@@ -685,15 +1658,15 @@ contract MidnightAdapterTest is Test {
         uint256 pendingFee = uint256(offer.maxUnits).mulDivDown(uint256(MAX_CONTINUOUS_FEE) * duration, 1e18);
         uint256 netCredit = offer.maxUnits - pendingFee;
         uint256 rate = (netCredit - paidAssets) * 1e18 / (paidAssets * duration);
-        setMinBuyRate(rate + 1);
+        setMinNetBuyRate(rate + 1);
 
         vm.prank(signerAllocator);
-        vm.expectRevert(IMidnightAdapterBase.BuyRateTooLow.selector);
-        adapter.take(offer, "", offer.maxUnits);
+        vm.expectRevert(IMidnightAdapterBase.NetBuyRateTooLow.selector);
+        adapter.take(offer, "", offer.maxUnits, abi.encode(address(0), bytes("")));
 
-        setMinBuyRate(rate);
+        setMinNetBuyRate(rate);
         vm.prank(signerAllocator);
-        adapter.take(offer, "", offer.maxUnits);
+        adapter.take(offer, "", offer.maxUnits, abi.encode(address(0), bytes("")));
         assertEq(adapter.marketData(marketId).netCredit, netCredit, "net rate accepted");
         assertEq(loanToken.balanceOf(address(realVault)), 10e18 - paidAssets, "includes settlement fee");
     }
@@ -704,6 +1677,7 @@ contract MidnightAdapterTest is Test {
         offer.buy = true;
         offer.maker = address(adapter);
 
+        offer.market.midnight = address(midnight);
         offer.market.loanToken = address(loanToken);
         uint256 numCollaterals = bound(vm.randomUint(), 1, 3);
         CollateralParams[] memory collateralParams = new CollateralParams[](numCollaterals);
@@ -744,6 +1718,197 @@ contract MidnightAdapterTest is Test {
         offer.maxAssets = 0;
     }
 
+    function testMaxNetSellRateDefault() public {
+        MidnightAdapter newAdapter = MidnightAdapter(
+            factory.createMidnightAdapter(address(parentVault), allDurations, address(0), bytes32("default"))
+        );
+        assertEq(newAdapter.maxNetSellRate(), 0, "sales below face value blocked by default");
+    }
+
+    function testShortfallAllowanceDefault() public {
+        MidnightAdapter newAdapter = MidnightAdapter(
+            factory.createMidnightAdapter(address(parentVault), allDurations, address(0), bytes32("default"))
+        );
+        assertEq(newAdapter.shortfallAllowance(), 0, "sales with shortfall blocked by default");
+    }
+
+    function testMaxNetSellRateZeroBlocksTakerSale() public {
+        Offer memory initial = buy(30 days, 1e18, discountTick);
+        uint256 tick = MAX_TICK - DEFAULT_TICK_SPACING;
+        Offer memory buyOffer = makeExternalOffer(initial.market, true, 1e18, tick);
+
+        setMaxNetSellRate(0);
+        vm.expectRevert(IMidnightAdapterBase.NetSellRateTooHigh.selector);
+        vm.prank(signerAllocator);
+        adapter.take(buyOffer, "", 1e18, "");
+    }
+
+    function testMaxNetSellRateZeroBlocksMakerSale() public {
+        Offer memory initial = buy(30 days, 1e18, discountTick);
+        uint256 tick = MAX_TICK - DEFAULT_TICK_SPACING;
+        Offer memory sellOffer = makeSellOffer(initial.market, 1e18, tick);
+        deal(address(loanToken), taker, 1e18);
+
+        setMaxNetSellRate(0);
+        vm.expectRevert(IMidnightAdapterBase.NetSellRateTooHigh.selector);
+        take(sellOffer);
+    }
+
+    function testMaxNetSellRateZeroAllowsTakerSaleAtOne() public {
+        Offer memory initial = buy(30 days, 1e18, MAX_TICK);
+        Offer memory buyOffer = makeExternalOffer(initial.market, true, 1e18, MAX_TICK);
+        bytes32 marketId = _marketId(initial.market);
+        uint256 netCreditBefore = adapter.marketData(marketId).netCredit;
+
+        setMaxNetSellRate(0);
+        vm.prank(signerAllocator);
+        adapter.take(buyOffer, "", 1e18, "");
+
+        assertEq(adapter.marketData(marketId).netCredit, netCreditBefore - 1e18, "net credit");
+    }
+
+    function testMaxNetSellRateZeroAllowsMakerSaleAtOne() public {
+        Offer memory initial = buy(30 days, 1e18, MAX_TICK);
+        Offer memory sellOffer = makeSellOffer(initial.market, 1e18, MAX_TICK);
+        bytes32 marketId = _marketId(initial.market);
+        uint256 netCreditBefore = adapter.marketData(marketId).netCredit;
+        deal(address(loanToken), taker, 1e18);
+
+        setMaxNetSellRate(0);
+        take(sellOffer);
+
+        assertEq(adapter.marketData(marketId).netCredit, netCreditBefore - 1e18, "net credit");
+    }
+
+    function testMaxNetSellRateDoesNotBlockForceDeallocate() public {
+        Offer memory initial = buy(30 days, 1e18, MAX_TICK);
+        deal(address(loanToken), address(this), 0.25e18);
+
+        setMaxNetSellRate(0);
+        forceDeallocate(initial.market, 0.25e18);
+        assertEq(adapter.marketData(_marketId(initial.market)).netCredit, 0.75e18);
+    }
+
+    /// @dev maxNetSellRate = 0 requires sale proceeds to cover the sold net credit (face value).
+    function testMaxNetSellRateZeroWithContinuousFee() public {
+        midnight.setDefaultContinuousFee(address(loanToken), MAX_CONTINUOUS_FEE);
+        Offer memory initial = buy(30 days, 1e18, discountTick);
+        bytes32 marketId = _marketId(initial.market);
+        (uint128 credit, uint128 pendingFee,) = midnight.updatePositionView(initial.market, marketId, address(adapter));
+        assertGt(pendingFee, 0, "continuous fee accrued");
+        uint256 sold = credit / 2;
+        // Face value is the sold net credit: units sold minus the pending fee they release.
+        uint256 soldNet = sold - uint256(pendingFee).mulDivUp(sold, credit);
+        uint256 passTick = TickLib.priceToTick(soldNet * 1e18 / sold, DEFAULT_TICK_SPACING);
+        uint256 failTick = passTick - DEFAULT_TICK_SPACING;
+        assertGe(sold.mulDivDown(TickLib.tickToPrice(passTick), 1e18), soldNet, "pass proceeds cover net credit");
+        assertLt(sold.mulDivDown(TickLib.tickToPrice(failTick), 1e18), soldNet, "fail proceeds below net credit");
+        assertLt(TickLib.tickToPrice(passTick), 1e18, "proceeds below the units sold");
+        deal(address(loanToken), taker, 2 * sold);
+
+        setMaxNetSellRate(0);
+        sellUnits(initial.market, sold, passTick);
+        uint256 netCreditAfter = adapter.marketData(marketId).netCredit;
+        vm.expectRevert(IMidnightAdapterBase.NetSellRateTooHigh.selector);
+        sellUnits(initial.market, sold, failTick);
+        assertEq(adapter.marketData(marketId).netCredit, netCreditAfter, "sale blocked");
+    }
+
+    /// @dev The sale is priced exactly at maxNetSellRate, so one tick lower reverts.
+    function testMaxNetSellRateBoundary() public {
+        uint256 price = TickLib.tickToPrice(MAX_TICK - 4);
+        uint256 saleRate = (1e18 - price).mulDivUp(1e18, price * 30 days);
+
+        deal(address(loanToken), address(parentVault), 1e18);
+        Offer memory offer = buyAtDiscount(32 days, 1e18);
+        skip(2 days);
+        deal(address(loanToken), taker, 1e18);
+        setMaxNetSellRate(saleRate - 1);
+
+        vm.expectRevert(IMidnightAdapterBase.NetSellRateTooHigh.selector);
+        sellUnits(offer.market, 1e18, MAX_TICK - 4);
+
+        setMaxNetSellRate(saleRate);
+        sellUnits(offer.market, 1e18, MAX_TICK - 4);
+
+        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 0, "net credit");
+        assertEq(adapter.realAssets(), 0, "real assets");
+    }
+
+    function testForceSellableOverridesMaxNetSellRate() public {
+        Offer memory initial = buy(30 days, 1e18, discountTick);
+        bytes32 marketId = _marketId(initial.market);
+        uint256 tick = MAX_TICK - DEFAULT_TICK_SPACING;
+        deal(address(loanToken), taker, 1e18);
+
+        setMaxNetSellRate(0);
+        vm.expectRevert(IMidnightAdapterBase.NetSellRateTooHigh.selector);
+        sellUnits(initial.market, 1e18, tick);
+
+        uint256 netCreditBefore = adapter.marketData(marketId).netCredit;
+        setForceSellable(marketId);
+        sellUnits(initial.market, 1e18, tick);
+        assertEq(adapter.marketData(marketId).netCredit, netCreditBefore - 1e18, "net credit");
+    }
+
+    function testMaxNetSellRatePostMaturityRequiresFaceValue() public {
+        Offer memory initial = buy(30 days, 2e18, MAX_TICK);
+        bytes32 marketId = _marketId(initial.market);
+        skip(31 days);
+        deal(address(loanToken), taker, 2e18);
+
+        vm.expectRevert(IMidnightAdapterBase.NetSellRateTooHigh.selector);
+        sellUnits(initial.market, 1e18, MAX_TICK - DEFAULT_TICK_SPACING);
+
+        sellUnits(initial.market, 1e18, MAX_TICK);
+        assertEq(adapter.marketData(marketId).netCredit, 1e18, "net credit");
+    }
+
+    function testMinForceSellPriceDefault(bytes32 marketId) public view {
+        assertEq(adapter.marketData(marketId).minForceSellPrice, 0, "no minimum price by default");
+    }
+
+    /// @dev The sale is priced exactly at minForceSellPrice, so one wei higher reverts.
+    function testMinForceSellPriceBoundary(bool postMaturity) public {
+        uint256 tick = MAX_TICK - 4;
+        uint256 price = TickLib.tickToPrice(tick);
+        Offer memory initial = buy(30 days, 1e18, MAX_TICK);
+        bytes32 marketId = _marketId(initial.market);
+        setForceSellable(marketId);
+        if (postMaturity) skip(31 days);
+        deal(address(loanToken), taker, 1e18);
+
+        setMinForceSellPrice(marketId, price + 1);
+        vm.expectRevert(IMidnightAdapterBase.ForceSellPriceTooLow.selector);
+        sellUnits(initial.market, 1e18, tick);
+
+        setMinForceSellPrice(marketId, price);
+        sellUnits(initial.market, 1e18, tick);
+        assertEq(adapter.marketData(marketId).netCredit, 0, "net credit");
+        assertEq(adapter.marketData(marketId).minForceSellPrice, price, "min price retained");
+    }
+
+    function testMinForceSellPriceIgnoredInOtherMarkets() public {
+        Offer memory initial = buy(30 days, 1e18, MAX_TICK);
+        bytes32 marketId = _marketId(initial.market);
+        deal(address(loanToken), taker, 1e18);
+
+        setMinForceSellPrice(marketId, type(uint128).max);
+        sellUnits(initial.market, 1e18, MAX_TICK);
+        assertEq(adapter.marketData(marketId).netCredit, 0, "net credit");
+    }
+
+    function testMinForceSellPriceDoesNotBlockForceDeallocate() public {
+        Offer memory initial = buy(30 days, 1e18, MAX_TICK);
+        bytes32 marketId = _marketId(initial.market);
+        deal(address(loanToken), address(this), 0.25e18);
+
+        setForceSellable(marketId);
+        setMinForceSellPrice(marketId, type(uint128).max);
+        forceDeallocate(initial.market, 0.25e18);
+        assertEq(adapter.marketData(marketId).netCredit, 0.75e18);
+    }
+
     function testRatifyLoanAssetMismatch(uint256 seed, address otherToken) public {
         vm.setSeed(seed);
         Offer memory offer = _ratificationSetup();
@@ -752,6 +1917,17 @@ contract MidnightAdapterTest is Test {
         bytes32 _root = root(offer);
         bytes memory data = ratifierData(_root, signerAllocator);
         vm.expectRevert(IMidnightAdapterBase.LoanAssetMismatch.selector);
+        adapter.isRatified(offer, data, taker);
+    }
+
+    function testRatifyNotMidnight(uint256 seed, address otherMidnight) public {
+        vm.setSeed(seed);
+        Offer memory offer = _ratificationSetup();
+        vm.assume(otherMidnight != address(midnight));
+        offer.market.midnight = otherMidnight;
+        bytes32 _root = root(offer);
+        bytes memory data = ratifierData(_root, signerAllocator);
+        vm.expectRevert(IMidnightAdapterBase.NotMidnight.selector);
         adapter.isRatified(offer, data, taker);
     }
 
@@ -764,23 +1940,6 @@ contract MidnightAdapterTest is Test {
         bytes memory data = ratifierData(_root, signerAllocator);
         vm.expectRevert(IMidnightAdapterBase.IncorrectMaker.selector);
         adapter.isRatified(offer, data, taker);
-    }
-
-    function testRatifyOtherAdapterAllocator(uint256 seed) public {
-        vm.setSeed(seed);
-        address otherAllocator = makeAddr("otherAllocator");
-        VaultV2Mock otherVault = new VaultV2Mock(address(loanToken), owner, curator, otherAllocator, address(0));
-        address otherAdapter = factory.createMidnightAdapter(address(otherVault));
-        Offer memory offer = _ratificationSetup();
-        offer.maker = otherAdapter;
-        bytes32 _root = root(offer);
-        vm.prank(signerAllocator);
-        vm.expectRevert(IMidnightAdapterPriceRatifierV1.Unauthorized.selector);
-        priceRatifier.setIsRootRatified(otherAdapter, _root, true);
-        vm.prank(otherAllocator);
-        priceRatifier.setIsRootRatified(otherAdapter, _root, true);
-        bytes memory data = abi.encode(_root, uint256(0), proof([offer]), address(0));
-        assertEq(priceRatifier.isRatified(offer, data, taker), CALLBACK_SUCCESS);
     }
 
     function testRatifyIncorrectCallbackAddress(uint256 seed) public {
@@ -801,63 +1960,11 @@ contract MidnightAdapterTest is Test {
         assertEq(adapter.isRatified(offer, data, taker), CALLBACK_SUCCESS, "callback success");
     }
 
-    function testRatifyTwoOfferTree(uint256 seed) public {
-        vm.setSeed(seed);
-        Offer memory offer = _ratificationSetup();
-        Offer memory sibling = _ratificationSetup();
-        bytes32 _root = root([offer, sibling]);
-
-        bytes memory data = ratifierData(_root, signerAllocator, 0, proof([offer, sibling]));
-        assertEq(adapter.isRatified(offer, data, taker), CALLBACK_SUCCESS, "first leaf");
-
-        bytes32[] memory siblingProof = new bytes32[](1);
-        siblingProof[0] = HashLib.hashPriceRatifierV1Offer(offer, address(0));
-        data = ratifierData(_root, signerAllocator, 1, siblingProof);
-        assertEq(adapter.isRatified(sibling, data, taker), CALLBACK_SUCCESS, "second leaf");
-
-        data = ratifierData(_root, signerAllocator, 0, siblingProof);
-        vm.expectRevert(IMidnightAdapterPriceRatifierV1.InvalidProof.selector);
-        adapter.isRatified(sibling, data, taker);
-    }
-
-    function testRatifyInvalidProof(uint256 seed) public {
-        vm.setSeed(seed);
-        Offer memory offer = _ratificationSetup();
-        bytes32 wrongRoot = keccak256("wrong root");
-        bytes32[] memory emptyProof = new bytes32[](0);
-        bytes memory data = ratifierData(wrongRoot, signerAllocator, 0, emptyProof);
-        vm.expectRevert(IMidnightAdapterPriceRatifierV1.InvalidProof.selector);
-        adapter.isRatified(offer, data, taker);
-    }
-
-    function testRatifySetterNotAllocator(uint256 seed) public {
-        vm.setSeed(seed);
-        address otherSigner = makeAddr("nonAllocatorSigner");
-        vm.assume(otherSigner != signerAllocator);
-        assertFalse(parentVault.isAllocator(otherSigner), "must not be allocator");
-
-        Offer memory offer = _ratificationSetup();
-        bytes32 _root = HashLib.hashPriceRatifierV1Offer(offer, address(0));
-        vm.prank(otherSigner);
-        vm.expectRevert(IMidnightAdapterPriceRatifierV1.Unauthorized.selector);
-        priceRatifier.setIsRootRatified(address(adapter), _root, true);
-    }
-
-    function testRatifySellOfferWithoutReduceOnly(uint256 seed) public {
+    function testRatifySellOfferIgnoresReduceOnly(uint256 seed, bool reduceOnly) public {
         vm.setSeed(seed);
         Offer memory offer = _ratificationSetup();
         offer.buy = false;
-        offer.reduceOnly = false;
-        bytes32 _root = HashLib.hashPriceRatifierV1Offer(offer, address(0));
-        bytes memory data = ratifierData(_root, signerAllocator);
-        assertEq(adapter.isRatified(offer, data, taker), CALLBACK_SUCCESS, "callback success");
-    }
-
-    function testRatifyReduceOnlySellAccepted(uint256 seed) public {
-        vm.setSeed(seed);
-        Offer memory offer = _ratificationSetup();
-        offer.buy = false;
-        offer.reduceOnly = true;
+        offer.reduceOnly = reduceOnly;
         bytes32 _root = HashLib.hashPriceRatifierV1Offer(offer, address(0));
         bytes memory data = ratifierData(_root, signerAllocator);
         assertEq(adapter.isRatified(offer, data, taker), CALLBACK_SUCCESS, "callback success");
@@ -874,42 +1981,6 @@ contract MidnightAdapterTest is Test {
         bytes memory data = ratifierData(_root, signerAllocator);
         vm.expectRevert(IMidnightAdapterBase.IncorrectReceiver.selector);
         adapter.isRatified(offer, data, taker);
-    }
-
-    function testUnratifyRootByAllocator(uint256 seed) public {
-        vm.setSeed(seed);
-        Offer memory offer = _ratificationSetup();
-        bytes32 _root = root(offer);
-        bytes memory data = ratifierData(_root, signerAllocator);
-        assertEq(adapter.isRatified(offer, data, taker), CALLBACK_SUCCESS, "ratifies before cancel");
-        vm.expectEmit(address(priceRatifier));
-        emit IMidnightAdapterPriceRatifierV1.SetIsRootRatified(signerAllocator, address(adapter), _root, false);
-        vm.prank(signerAllocator);
-        priceRatifier.setIsRootRatified(address(adapter), _root, false);
-        assertFalse(priceRatifier.isRootRatified(address(adapter), _root), "root unratified");
-        vm.expectRevert(IMidnightAdapterPriceRatifierV1.NotRatified.selector);
-        adapter.isRatified(offer, data, taker);
-    }
-
-    function testUnratifyRootBySentinel(uint256 seed, address sentinel) public {
-        vm.setSeed(seed);
-        vm.assume(sentinel != signerAllocator);
-        stdstore.target(address(parentVault)).sig("isSentinel(address)").with_key(sentinel).checked_write(true);
-        Offer memory offer = _ratificationSetup();
-        bytes32 _root = root(offer);
-        bytes memory data = ratifierData(_root, signerAllocator);
-        vm.prank(sentinel);
-        priceRatifier.setIsRootRatified(address(adapter), _root, false);
-        assertFalse(priceRatifier.isRootRatified(address(adapter), _root), "root unratified");
-        vm.expectRevert(IMidnightAdapterPriceRatifierV1.NotRatified.selector);
-        adapter.isRatified(offer, data, taker);
-    }
-
-    function testUnratifyRootUnauthorized(address caller) public {
-        vm.assume(!parentVault.isAllocator(caller) && !parentVault.isSentinel(caller));
-        vm.prank(caller);
-        vm.expectRevert(IMidnightAdapterPriceRatifierV1.Unauthorized.selector);
-        priceRatifier.setIsRootRatified(address(adapter), keccak256("some root"), false);
     }
 
     function testSetIsSubRatifierUnauthorized(address caller, address subRatifier, bool newIsSubRatifier) public {
@@ -980,8 +2051,6 @@ contract MidnightAdapterTest is Test {
         midnight.take(offer, rogueData, offer.maxUnits, taker, address(0), address(0), "");
         offer.callback = address(adapter);
 
-        offer.reduceOnly = false;
-
         // The rogue sub-ratifier does approve the same offer once well-shaped.
         vm.prank(taker);
         midnight.take(offer, rogueData, offer.maxUnits, taker, address(0), address(0), "");
@@ -1005,58 +2074,6 @@ contract MidnightAdapterTest is Test {
         assertGt(adapter.realAssets(), 0, "position opened");
     }
 
-    function testRemovedAllocatorCannotRatify() public {
-        Offer memory offer = makeBuyOffer(30 days, 1e18, discountTick);
-        bytes32 _root = root(offer);
-        stdstore.target(address(parentVault)).sig("isAllocator(address)").with_key(signerAllocator).checked_write(false);
-        vm.prank(signerAllocator);
-        vm.expectRevert(IMidnightAdapterPriceRatifierV1.Unauthorized.selector);
-        priceRatifier.setIsRootRatified(address(adapter), _root, true);
-    }
-
-    function testSharedRatifierTwoAdapters() public {
-        address otherAllocator = makeAddr("otherAllocator");
-        VaultV2Mock otherVault = new VaultV2Mock(address(loanToken), owner, curator, otherAllocator, address(0));
-        IMidnightAdapter otherAdapter = IMidnightAdapter(factory.createMidnightAdapter(address(otherVault)));
-        vm.prank(curator);
-        otherAdapter.submit(abi.encodeCall(IMidnightAdapterBase.setMaxTtm, (type(uint32).max)));
-        otherAdapter.setMaxTtm(type(uint32).max);
-        vm.prank(otherAllocator);
-        otherAdapter.setIsSubRatifier(address(priceRatifier), true);
-        disableDurationCaps(otherAdapter);
-        deal(address(loanToken), address(otherVault), 1_000_000e18);
-
-        Offer memory offerA = makeBuyOffer(30 days, 1e18, discountTick);
-        Offer memory offerB = makeBuyOffer(30 days, 1e18, discountTick);
-        offerB.maker = address(otherAdapter);
-        offerB.callback = address(otherAdapter);
-        offerB.ratifier = address(otherAdapter);
-        midnight.supplyCollateral(offerA.market, 0, 2 * uint256(offerA.maxUnits), taker);
-        midnight.supplyCollateral(offerA.market, 1, 2 * uint256(offerA.maxUnits), taker);
-
-        // A's allocator cannot act on B's roots.
-        vm.prank(signerAllocator);
-        vm.expectRevert(IMidnightAdapterPriceRatifierV1.Unauthorized.selector);
-        priceRatifier.setIsRootRatified(address(otherAdapter), root(offerB), false);
-
-        // Canceling A's root value on B does not affect A.
-        vm.prank(otherAllocator);
-        priceRatifier.setIsRootRatified(address(otherAdapter), root(offerA), false);
-        bytes memory dataA = ratify([offerA], signerAllocator);
-        vm.prank(taker);
-        midnight.take(offerA, dataA, offerA.maxUnits, taker, taker, address(0), "");
-        assertGt(adapter.realAssets(), 0, "A position opened");
-
-        // B takes with its own allocator through the same ratifier deployment.
-        vm.prank(otherAllocator);
-        priceRatifier.setIsRootRatified(address(otherAdapter), root(offerB), true);
-        bytes memory dataB =
-            abi.encode(address(priceRatifier), abi.encode(root(offerB), 0, proof([offerB]), address(0)));
-        vm.prank(taker);
-        midnight.take(offerB, dataB, offerB.maxUnits, taker, taker, address(0), "");
-        assertGt(otherAdapter.realAssets(), 0, "B position opened");
-    }
-
     function testGarbageSubRatifierRatifierFailed() public {
         GarbageSubRatifier garbage = new GarbageSubRatifier();
         addSubRatifier(adapter, address(garbage));
@@ -1072,63 +2089,74 @@ contract MidnightAdapterTest is Test {
 
     /* MAX TTM */
 
-    function testSetMaxTtmNotAuthorized(address caller, uint256 newMaxTtm) public {
-        vm.assume(caller != curator);
-        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
-        vm.prank(caller);
-        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setMaxTtm, (newMaxTtm)));
-    }
-
-    function testSetMaxTtmNotTimelocked(address caller, uint256 newMaxTtm) public {
+    function testIncreaseMaxTtmNotTimelocked(address caller, uint256 newMaxTtm) public {
         vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
         vm.prank(caller);
-        adapter.setMaxTtm(newMaxTtm);
+        adapter.increaseMaxTtm(newMaxTtm);
     }
 
-    function testSetMaxTtmAuthorized(uint256 oldMaxTtm, uint256 newMaxTtm) public {
-        oldMaxTtm = bound(oldMaxTtm, 0, type(uint32).max);
-        newMaxTtm = bound(newMaxTtm, 0, type(uint32).max);
+    function testIncreaseMaxTtmAuthorized(uint256 oldMaxTtm, uint256 newMaxTtm) public {
+        oldMaxTtm = bound(oldMaxTtm, 0, type(uint128).max);
+        newMaxTtm = bound(newMaxTtm, oldMaxTtm, type(uint128).max);
         setUpMaxTtm(oldMaxTtm);
         vm.prank(curator);
-        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setMaxTtm, (newMaxTtm)));
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseMaxTtm, (newMaxTtm)));
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.SetMaxTtm(newMaxTtm);
-        adapter.setMaxTtm(newMaxTtm);
+        emit IMidnightAdapterBase.IncreaseMaxTtm(newMaxTtm);
+        adapter.increaseMaxTtm(newMaxTtm);
         assertEq(adapter.maxTtm(), newMaxTtm, "maxTtm");
     }
 
-    function testSetMaxTtmOverflow(uint256 newMaxTtm) public {
-        newMaxTtm = bound(newMaxTtm, uint256(type(uint32).max) + 1, type(uint256).max);
+    function testIncreaseMaxTtmTooLow(uint256 oldMaxTtm) public {
+        oldMaxTtm = bound(oldMaxTtm, 1, type(uint128).max);
+        setUpMaxTtm(oldMaxTtm);
+        uint256 newMaxTtm = oldMaxTtm - 1;
         vm.prank(curator);
-        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setMaxTtm, (newMaxTtm)));
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseMaxTtm, (newMaxTtm)));
+        vm.expectRevert(IMidnightAdapterBase.MaxTtmTooLow.selector);
+        adapter.increaseMaxTtm(newMaxTtm);
+    }
+
+    function testIncreaseMaxTtmOverflow(uint256 newMaxTtm) public {
+        newMaxTtm = bound(newMaxTtm, uint256(type(uint128).max) + 1, type(uint256).max);
+        vm.prank(curator);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseMaxTtm, (newMaxTtm)));
         vm.expectRevert(ErrorsLib.CastOverflow.selector);
-        adapter.setMaxTtm(newMaxTtm);
+        adapter.increaseMaxTtm(newMaxTtm);
     }
 
-    function testSetMaxTtmTimelocked(uint256 newMaxTtm, uint256 duration) public {
-        newMaxTtm = bound(newMaxTtm, 0, type(uint32).max);
-        duration = bound(duration, 1, 3650 days);
-        submitTimelock(IMidnightAdapterBase.setMaxTtm.selector, duration);
+    function testDecreaseMaxTtmNotAuthorized(address caller) public {
+        vm.assume(caller != curator && !parentVault.isSentinel(caller));
+        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        vm.prank(caller);
+        adapter.decreaseMaxTtm(0);
+    }
 
-        bytes memory data = abi.encodeCall(IMidnightAdapterBase.setMaxTtm, (newMaxTtm));
-        vm.prank(curator);
-        adapter.submit(data);
+    function testDecreaseMaxTtm(uint256 oldMaxTtm, uint256 newMaxTtm, bool sentinel) public {
+        oldMaxTtm = bound(oldMaxTtm, 1, type(uint128).max);
+        newMaxTtm = bound(newMaxTtm, 0, oldMaxTtm);
+        setUpMaxTtm(oldMaxTtm);
 
-        skip(duration - 1);
-        vm.expectRevert(IMidnightAdapterBase.TimelockNotExpired.selector);
-        adapter.setMaxTtm(newMaxTtm);
+        address caller = curator;
+        if (sentinel) {
+            caller = makeAddr("maxTtmSentinel");
+            stdstore.target(address(parentVault)).sig("isSentinel(address)").with_key(caller).checked_write(true);
+        }
 
-        skip(1);
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.Accept(IMidnightAdapterBase.setMaxTtm.selector, data);
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.SetMaxTtm(newMaxTtm);
-        adapter.setMaxTtm(newMaxTtm);
+        emit IMidnightAdapterBase.DecreaseMaxTtm(caller, newMaxTtm);
+        vm.prank(caller);
+        adapter.decreaseMaxTtm(newMaxTtm);
         assertEq(adapter.maxTtm(), newMaxTtm, "maxTtm");
-        assertEq(adapter.executableAt(data), 0, "executableAt");
+    }
 
-        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
-        adapter.setMaxTtm(newMaxTtm);
+    function testDecreaseMaxTtmTooHigh(uint256 oldMaxTtm) public {
+        oldMaxTtm = bound(oldMaxTtm, 0, type(uint128).max - 1);
+        setUpMaxTtm(oldMaxTtm);
+        uint256 newMaxTtm = oldMaxTtm + 1;
+        vm.expectRevert(IMidnightAdapterBase.MaxTtmTooHigh.selector);
+        vm.prank(curator);
+        adapter.decreaseMaxTtm(newMaxTtm);
     }
 
     function testMaxTtmUpdatesApplyToSignedOffer() public {
@@ -1147,7 +2175,7 @@ contract MidnightAdapterTest is Test {
     }
 
     function testMaxTtmBoundary(uint256 maxTtm, bool takerBuy) public {
-        maxTtm = bound(maxTtm, 0, 365 days);
+        maxTtm = bound(maxTtm, 1, 365 days);
         setUpMaxTtm(maxTtm);
         Offer memory offer = makeBuyOffer(maxTtm + 1, 1e18, MAX_TICK);
         if (takerBuy) {
@@ -1161,7 +2189,7 @@ contract MidnightAdapterTest is Test {
         if (takerBuy) {
             vm.prank(signerAllocator);
             vm.expectRevert(IMidnightAdapterBase.BuyTtmTooHigh.selector);
-            adapter.take(offer, "", offer.maxUnits);
+            adapter.take(offer, "", offer.maxUnits, abi.encode(address(0), bytes("")));
         } else {
             vm.expectRevert(IMidnightAdapterBase.BuyTtmTooHigh.selector);
             take(offer);
@@ -1174,23 +2202,13 @@ contract MidnightAdapterTest is Test {
         skip(1);
         if (takerBuy) {
             vm.prank(signerAllocator);
-            adapter.take(offer, "", offer.maxUnits);
+            adapter.take(offer, "", offer.maxUnits, abi.encode(address(0), bytes("")));
         } else {
             take(offer);
         }
         assertEq(adapter.marketData(_marketId(offer.market)).netCredit, offer.maxUnits, "remaining duration accepted");
         assertEq(parentVault.allocation(adapter.adapterId()), offer.maxUnits, "allocation");
         assertEq(loanToken.balanceOf(address(parentVault)), balanceBefore - 1e18, "paid assets");
-    }
-
-    function testMaxTtmBelowLimit(uint256 maxTtm, uint256 duration) public {
-        maxTtm = bound(maxTtm, 1, 365 days);
-        duration = bound(duration, 0, maxTtm - 1);
-        setUpMaxTtm(maxTtm);
-
-        Offer memory offer = buy(duration, 1e18);
-
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, offer.maxUnits, "shorter duration accepted");
     }
 
     function testMaxTtmCoversMidnightMaturityLimitAfter2106() public {
@@ -1201,7 +2219,6 @@ contract MidnightAdapterTest is Test {
         assertEq(data.netCredit, offer.maxUnits);
         assertEq(data.maturity, vm.getBlockTimestamp() + 100 * 365 days);
         assertEq(adapter.maxTtm(), type(uint32).max);
-        assertEq(adapter.shortfallUpdatedAt(), vm.getBlockTimestamp());
     }
 
     function testMaxTtmZero() public {
@@ -1210,9 +2227,6 @@ contract MidnightAdapterTest is Test {
         midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
         vm.expectRevert(IMidnightAdapterBase.BuyTtmTooHigh.selector);
         take(offer);
-
-        offer = buy(0, 1e18);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, offer.maxUnits, "at-maturity buy accepted");
     }
 
     function testMaxTtmDoesNotRestrictSells(uint256 maxTtm, bool takerSale) public {
@@ -1223,7 +2237,7 @@ contract MidnightAdapterTest is Test {
         if (takerSale) {
             Offer memory buyOffer = makeExternalOffer(offer.market, true, 1e18, MAX_TICK);
             vm.prank(signerAllocator);
-            adapter.take(buyOffer, "", buyOffer.maxUnits);
+            adapter.take(buyOffer, "", buyOffer.maxUnits, "");
         } else {
             sell(offer.market, offer.maxUnits);
         }
@@ -1234,43 +2248,182 @@ contract MidnightAdapterTest is Test {
 
     /* FACTORY */
 
-    function testFactoryCreateMidnightAdapter() public {
+    function testFactoryCreateMidnightAdapter(bytes32 preSalt) public {
         VaultV2Mock newVault = new VaultV2Mock(address(loanToken), owner, curator, signerAllocator, address(0));
 
-        vm.expectEmit(true, false, false, false, address(factory));
-        emit IMidnightAdapterFactory.CreateMidnightAdapter(address(newVault), address(0));
-        address newAdapter = factory.createMidnightAdapter(address(newVault));
+        bytes32 initCodeHash = keccak256(
+            abi.encodePacked(
+                type(MidnightAdapter).creationCode,
+                abi.encode(address(newVault), address(midnight), allDurations, address(0))
+            )
+        );
+        bytes32 salt = keccak256(abi.encode(preSalt, address(this)));
+        address expected =
+            address(uint160(uint256(keccak256(abi.encodePacked(uint8(0xff), address(factory), salt, initCodeHash)))));
+        vm.expectEmit(address(factory));
+        emit IMidnightAdapterFactory.CreateMidnightAdapter(
+            address(this), address(newVault), allDurations, preSalt, expected, address(0)
+        );
+        address newAdapter = factory.createMidnightAdapter(address(newVault), allDurations, address(0), preSalt);
 
-        assertEq(factory.midnightAdapter(address(newVault)), newAdapter, "midnightAdapter");
-        assertTrue(factory.isMidnightAdapter(newAdapter), "isMidnightAdapter");
+        assertEq(newAdapter, expected, "expected address");
+        assertTrue(factory.isCreated(newAdapter), "isCreated");
+        assertEq(IMidnightAdapter(newAdapter).factory(), address(factory), "factory");
         assertEq(IMidnightAdapter(newAdapter).parentVault(), address(newVault), "parentVault");
         assertEq(IMidnightAdapter(newAdapter).midnight(), address(midnight), "midnight");
         assertEq(IMidnightAdapter(newAdapter).durations(), allDurations, "durations");
         assertEq(IMidnightAdapter(newAdapter).maxTtm(), 0, "default maxTtm");
         assertTrue(midnight.isAuthorized(newAdapter, newAdapter), "adapter is its own ratifier");
 
-        // Fixed salt: one adapter per vault.
         vm.expectRevert();
-        factory.createMidnightAdapter(address(newVault));
+        factory.createMidnightAdapter(address(newVault), allDurations, address(0), preSalt);
+
+        bytes32 differentPreSalt = bytes32(uint256(preSalt) ^ 1);
+        address otherAdapter =
+            factory.createMidnightAdapter(address(newVault), allDurations, address(0), differentPreSalt);
+        assertTrue(otherAdapter != newAdapter, "different preSalts create different adapters");
+        assertTrue(factory.isCreated(newAdapter), "first adapter registered");
+        assertTrue(factory.isCreated(otherAdapter), "different preSalt adapter registered");
+
+        address otherCaller = makeAddr("other");
+        vm.prank(otherCaller);
+        address otherCallerAdapter = factory.createMidnightAdapter(address(newVault), allDurations, address(0), preSalt);
+        assertTrue(otherCallerAdapter != newAdapter, "different callers create different adapters");
+        assertTrue(factory.isCreated(otherCallerAdapter), "other caller adapter registered");
+
+        uint256[] memory singleDuration = new uint256[](1);
+        singleDuration[0] = allDurations[0];
+        address otherDurationsAdapter =
+            factory.createMidnightAdapter(address(newVault), singleDuration, address(0), preSalt);
+        assertTrue(otherDurationsAdapter != newAdapter, "different durations create different adapters");
+        assertEq(IMidnightAdapter(otherDurationsAdapter).durations(), singleDuration, "durations");
+        assertTrue(factory.isCreated(otherDurationsAdapter), "other durations adapter registered");
     }
 
     function testFactoryConstructor() public {
+        address expectedFactory = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
         vm.expectEmit();
-        emit IMidnightAdapterFactory.CreateMidnightAdapterFactory(address(midnight), allDurations);
-        MidnightAdapterFactory newFactory = new MidnightAdapterFactory(address(midnight), allDurations);
+        emit IMidnightAdapterFactory.CreateMidnightAdapterFactory(address(midnight));
+        MidnightAdapterFactory newFactory = new MidnightAdapterFactory(address(midnight));
+        assertEq(address(newFactory), expectedFactory);
         assertEq(newFactory.midnight(), address(midnight), "midnight");
-        assertEq(newFactory.durationsLength(), allDurations.length, "durationsLength");
+    }
+
+    function testFactoryAllowsZeroEnterGateFactory() public {
+        MidnightAdapterFactory newFactory = new MidnightAdapterFactory(address(midnight));
+
+        address created = newFactory.createMidnightAdapter(address(parentVault), allDurations, address(0), bytes32(0));
+        assertEq(IMidnightAdapter(created).enterGateFactory(), address(0));
+    }
+
+    function testFactoryUsesPassedGateFactory(bytes32 preSalt) public {
+        address gateFactory = address(new IKRCompatibleEnterGateFactory());
+        MidnightAdapterFactory newFactory = new MidnightAdapterFactory(address(midnight));
+        assertGt(gateFactory.code.length, 0);
+
+        bytes32 initCodeHash = keccak256(
+            abi.encodePacked(
+                type(MidnightAdapter).creationCode,
+                abi.encode(address(parentVault), address(midnight), allDurations, gateFactory)
+            )
+        );
+        bytes32 salt = keccak256(abi.encode(preSalt, address(this)));
+        address expectedAdapter = vm.computeCreate2Address(salt, initCodeHash, address(newFactory));
+        vm.expectEmit(address(newFactory));
+        emit IMidnightAdapterFactory.CreateMidnightAdapter(
+            address(this), address(parentVault), allDurations, preSalt, expectedAdapter, gateFactory
+        );
+        address created = newFactory.createMidnightAdapter(address(parentVault), allDurations, gateFactory, preSalt);
+
+        assertEq(created, expectedAdapter);
+        assertEq(IMidnightAdapter(created).enterGateFactory(), gateFactory);
+        assertTrue(newFactory.isCreated(created));
+
+        address otherGateFactory = address(new IKRCompatibleEnterGateFactory());
+        address otherCreated =
+            newFactory.createMidnightAdapter(address(parentVault), allDurations, otherGateFactory, preSalt);
+        assertNotEq(otherCreated, created);
+        assertEq(IMidnightAdapter(otherCreated).enterGateFactory(), otherGateFactory);
+        assertTrue(newFactory.isCreated(otherCreated));
+
+        vm.expectRevert();
+        newFactory.createMidnightAdapter(address(parentVault), allDurations, gateFactory, preSalt);
+    }
+
+    function testFactoryDifferentSalts(bytes32 firstPreSalt, bytes32 secondPreSalt) public {
+        vm.assume(firstPreSalt != secondPreSalt);
+        MidnightAdapterFactory newFactory = new MidnightAdapterFactory(address(midnight));
+        address first = newFactory.createMidnightAdapter(address(parentVault), allDurations, address(0), firstPreSalt);
+        address second = newFactory.createMidnightAdapter(address(parentVault), allDurations, address(0), secondPreSalt);
+
+        assertNotEq(first, second);
+        assertTrue(newFactory.isCreated(first));
+        assertTrue(newFactory.isCreated(second));
+    }
+
+    function testConstructorTooManyDurations() public {
+        VaultV2Mock newVault = new VaultV2Mock(address(loanToken), owner, curator, signerAllocator, address(0));
+
+        uint256[] memory durations = new uint256[](adapter.MAX_DURATIONS() + 1);
+        for (uint256 i; i < durations.length; i++) {
+            durations[i] = i + 1;
+        }
+        vm.expectRevert(IMidnightAdapterBase.TooManyDurations.selector);
+        factory.createMidnightAdapter(address(newVault), durations, address(0), bytes32(0));
+    }
+
+    function testConstructorDurationTooHigh(uint256 value) public {
+        VaultV2Mock newVault = new VaultV2Mock(address(loanToken), owner, curator, signerAllocator, address(0));
+
+        value = bound(value, uint256(type(uint32).max) + 1, type(uint256).max);
+        uint256[] memory durations = new uint256[](1);
+        durations[0] = value;
+        vm.expectRevert(IMidnightAdapterBase.DurationTooHigh.selector);
+        factory.createMidnightAdapter(address(newVault), durations, address(0), bytes32(0));
+    }
+
+    function testConstructorZeroDuration() public {
+        VaultV2Mock newVault = new VaultV2Mock(address(loanToken), owner, curator, signerAllocator, address(0));
+
+        uint256[] memory durations = new uint256[](1);
+        vm.expectRevert(IMidnightAdapterBase.DurationsNotIncreasing.selector);
+        factory.createMidnightAdapter(address(newVault), durations, address(0), bytes32(0));
+    }
+
+    function testConstructorDurationsNotIncreasing(uint32 first, uint32 second) public {
+        VaultV2Mock newVault = new VaultV2Mock(address(loanToken), owner, curator, signerAllocator, address(0));
+
+        first = uint32(bound(first, 1, type(uint32).max));
+        second = uint32(bound(second, 0, first));
+        uint256[] memory durations = new uint256[](2);
+        durations[0] = first;
+        durations[1] = second;
+        vm.expectRevert(IMidnightAdapterBase.DurationsNotIncreasing.selector);
+        factory.createMidnightAdapter(address(newVault), durations, address(0), bytes32(0));
     }
 
     /* DURATIONS */
 
+    function testConstructorEvent(bool withEnterGateFactory) public {
+        VaultV2Mock newVault = new VaultV2Mock(address(loanToken), owner, curator, signerAllocator, address(0));
+        address gateFactory = withEnterGateFactory ? makeAddr("enterGateFactory") : address(0);
+
+        vm.expectEmit();
+        emit IMidnightAdapterBase.Constructor(address(newVault), address(midnight), allDurations, gateFactory);
+        factory.createMidnightAdapter(address(newVault), allDurations, gateFactory, bytes32(0));
+    }
+
     function testConstructorGetters() public view {
+        assertEq(adapter.factory(), address(factory), "factory");
         assertEq(adapter.asset(), address(loanToken), "asset");
         assertEq(adapter.parentVault(), address(parentVault), "parentVault");
         assertEq(adapter.midnight(), address(midnight), "midnight");
+        assertEq(loanToken.allowance(address(adapter), address(midnight)), 0, "midnight allowance");
+        assertEq(loanToken.allowance(address(adapter), address(parentVault)), 0, "vault allowance");
         assertEq(adapter.maxTtm(), type(uint32).max, "maxTtm");
         assertEq(adapter.skimRecipient(), address(0), "skimRecipient");
         assertEq(adapter.durationsLength(), allDurations.length, "durationsLength");
+        assertEq(adapter.minNetBuyRate(), 0, "minNetBuyRate");
         bytes32 expectedPackedDurations;
         for (uint256 i = 0; i < allDurations.length; i++) {
             expectedPackedDurations |= bytes32(allDurations[i] << (32 * i));
@@ -1278,58 +2431,37 @@ contract MidnightAdapterTest is Test {
         assertEq(adapter.packedDurations(), expectedPackedDurations, "packedDurations");
     }
 
-    /* INTERNAL DURATION CAPS */
-
-    function testDurationCapsDefaultToZero() public {
+    function testNoDurations() public {
         VaultV2Mock vault = new VaultV2Mock(address(loanToken), owner, curator, signerAllocator, address(0));
-        IMidnightAdapter fresh = IMidnightAdapter(factory.createMidnightAdapter(address(vault)));
-        for (uint256 i; i < allDurations.length; i++) {
-            assertEq(vault.relativeCap(keccak256(durationIdData(fresh, allDurations[i]))), 0);
-            assertEq(vault.absoluteCap(keccak256(durationIdData(fresh, allDurations[i]))), 0);
-        }
-        assertEq(storedDurationAllocations(fresh), new uint256[](allDurations.length));
-    }
-
-    /// forge-config: default.isolate = true
-    function testDurationCapsUseVaultGovernance() public {
-        setUpRealVault();
-        bytes memory idData = durationIdData(adapter, 7 days);
-        bytes32 id = keccak256(idData);
-        decreaseDurationCap(1, 0);
-        Offer memory blocked = fundedDurationOffer(7 days, 1e18);
-        vm.expectRevert(IMidnightAdapterBase.DurationRelativeCapExceeded.selector);
-        take(blocked);
-
-        vm.expectRevert(ErrorsLib.Unauthorized.selector);
-        realVault.decreaseRelativeCap(idData, 0);
-        submitAndCall(
-            realVault, abi.encodeCall(IVaultV2.increaseTimelock, (IVaultV2.increaseRelativeCap.selector, 1 days))
-        );
-        bytes memory data = abi.encodeCall(IVaultV2.increaseRelativeCap, (idData, 0.1e18));
-        vm.expectRevert(ErrorsLib.DataNotTimelocked.selector);
-        realVault.increaseRelativeCap(idData, 0.1e18);
+        IMidnightAdapter noDurations =
+            IMidnightAdapter(factory.createMidnightAdapter(address(vault), new uint256[](0), address(0), bytes32(0)));
         vm.prank(curator);
-        realVault.submit(data);
-        vm.expectRevert(ErrorsLib.TimelockNotExpired.selector);
-        realVault.increaseRelativeCap(idData, 0.1e18);
-        skip(1 days);
-        realVault.increaseRelativeCap(idData, 0.1e18);
-        assertEq(realVault.relativeCap(id), 0.1e18);
-        buyOnRealVault(7 days, 1e18);
-        assertEq(storedDurationAllocations(adapter)[1], 1e18);
-        assertEq(realVault.allocation(id), 0, "duration exposure is internal to the adapter");
-        assertEq(realVault.absoluteCap(id), type(uint128).max, "duration absolute cap disabled");
+        noDurations.submit(abi.encodeCall(IMidnightAdapterBase.increaseMaxTtm, (type(uint32).max)));
+        noDurations.increaseMaxTtm(type(uint32).max);
+        vm.prank(signerAllocator);
+        noDurations.setIsSubRatifier(address(priceRatifier), true);
+        deal(address(loanToken), address(vault), 1_000_000e18);
 
-        address sentinel = makeAddr("duration sentinel");
-        vm.prank(owner);
-        realVault.setIsSentinel(sentinel, true);
-        vm.prank(sentinel);
-        realVault.decreaseRelativeCap(idData, 0);
-        assertEq(realVault.relativeCap(id), 0);
-        blocked = fundedDurationOffer(8 days, 1e18);
-        vm.expectRevert(IMidnightAdapterBase.DurationRelativeCapExceeded.selector);
-        take(blocked);
+        Offer memory offer = makeBuyOffer(7 days, 1e18, MAX_TICK);
+        offer.maker = address(noDurations);
+        offer.callback = address(noDurations);
+        offer.ratifier = address(noDurations);
+        midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
+        midnight.supplyCollateral(offer.market, 1, offer.maxUnits, taker);
+        bytes32 _root = root([offer]);
+        vm.prank(signerAllocator);
+        priceRatifier.setIsRootRatified(address(noDurations), _root, true, signerAllocator);
+        bytes memory data = abi.encode(address(priceRatifier), abi.encode(_root, 0, proof([offer]), address(0)));
+        this.takeWithAccrual(offer, data, taker, address(0));
+
+        assertEq(noDurations.marketData(_marketId(offer.market)).netCredit, offer.maxUnits, "buy works");
+        assertEq(noDurations.durations(), new uint256[](0), "durations");
+        assertEq(noDurations.durationAllocations(0), new uint256[](0), "durationAllocations");
+        vm.expectRevert(IMidnightAdapterBase.InvalidLength.selector);
+        noDurations.durationAllocations(1);
     }
+
+    /* INTERNAL DURATION CAPS */
 
     /// forge-config: default.isolate = true
     function testDurationAbsoluteCapExceeded() public {
@@ -1343,6 +2475,17 @@ contract MidnightAdapterTest is Test {
         take(fundedDurationOffer(7 days, 1e18));
         take(fundedDurationOffer(6 days, 2e18));
         assertEq(storedDurationAllocations(adapter)[1], 1e18, "7 day absolute cap");
+    }
+
+    /// forge-config: default.isolate = true
+    function testDurationAbsoluteCapZeroRejectsZeroUnitBuy() public {
+        setUpRealVault();
+        decreaseDurationAbsoluteCap(1, 0);
+        Offer memory offer = fundedDurationOffer(7 days, 1e18);
+        bytes memory data = ratify([offer], signerAllocator);
+        vm.prank(taker);
+        vm.expectRevert(IMidnightAdapterBase.DurationZeroAbsoluteCap.selector);
+        midnight.take(offer, data, 0, taker, taker, address(0), "");
     }
 
     /// forge-config: default.isolate = true
@@ -1387,12 +2530,14 @@ contract MidnightAdapterTest is Test {
         decreaseDurationCap(1, 0);
         bytes memory idData = durationIdData(adapter, 7 days);
         submitAndCall(
-            realVault, abi.encodeCall(IVaultV2.increaseRelativeCap, (abi.encode("duration", uint256(7 days)), 1e18))
+            realVault,
+            abi.encodeCall(IVaultV2.increaseRelativeCap, (abi.encode("this/duration", uint256(7 days)), 1e18))
         );
         submitAndCall(
             realVault,
             abi.encodeCall(
-                IVaultV2.increaseRelativeCap, (abi.encode("duration", makeAddr("other adapter"), uint256(7 days)), 1e18)
+                IVaultV2.increaseRelativeCap,
+                (abi.encode("this/duration", makeAddr("other adapter"), uint256(7 days)), 1e18)
             )
         );
         Offer memory offer = fundedDurationOffer(7 days, 1e18);
@@ -1439,14 +2584,14 @@ contract MidnightAdapterTest is Test {
         Offer memory offer = makeExternalOffer(market, false, 1e18, MAX_TICK);
         vm.prank(signerAllocator);
         vm.expectRevert(IMidnightAdapterBase.DurationRelativeCapExceeded.selector);
-        adapter.take(offer, "", offer.maxUnits);
+        adapter.take(offer, "", offer.maxUnits, abi.encode(address(0), bytes("")));
         assertEq(adapter.marketIdsLength(), 0);
 
         // Exactly seven days was included; one second below it is excluded.
         skip(1);
         offer.expiry = block.timestamp;
         vm.prank(signerAllocator);
-        adapter.take(offer, "", offer.maxUnits);
+        adapter.take(offer, "", offer.maxUnits, abi.encode(address(0), bytes("")));
         assertEq(storedDurationAllocations(adapter)[1], 0);
         assertEq(storedDurationAllocations(adapter)[0], 1e18);
     }
@@ -1497,7 +2642,7 @@ contract MidnightAdapterTest is Test {
             take(next);
             midnight.updatePosition(initial.market, address(adapter));
             assertEq(storedDurationAllocations(adapter)[2], 2e18, "Midnight update alone does not synchronize caps");
-            adapter.withdrawToVault(initial.market, 0);
+            withdrawToVault(initial.market, 0);
             assertApproxEqAbs(storedDurationAllocations(adapter)[2], 1e18, 1, "zero withdrawal synchronizes loss");
         }
         take(next);
@@ -1515,7 +2660,7 @@ contract MidnightAdapterTest is Test {
         uint256 liveCredit = credit - pendingFee;
         assertEq(storedDurationAllocations(adapter)[0], storedCredit, "fees and losses do not change stored caps");
         assertGe(storedCredit, liveCredit, "stored credit conservatively bounds live credit");
-        adapter.withdrawToVault(initial.market, 0);
+        withdrawToVault(initial.market, 0);
         assertEq(storedDurationAllocations(adapter)[0], liveCredit, "synchronized exposure");
     }
 
@@ -1530,8 +2675,9 @@ contract MidnightAdapterTest is Test {
         } else if (exitKind == 1) {
             vm.prank(taker);
             midnight.repay(initial.market, 1e18, taker, address(0), "");
-            adapter.withdrawToVault(initial.market, 1e18);
+            withdrawToVault(initial.market, 1e18);
         } else {
+            deal(address(loanToken), address(this), 1e18);
             forceDeallocateOnRealVault(initial.market, 1e18);
         }
         assertEq(storedDurationAllocations(adapter)[1], 1e18);
@@ -1541,24 +2687,22 @@ contract MidnightAdapterTest is Test {
     /// forge-config: default.isolate = true
     function testDurationCapsCheckAfterSelfFunding() public {
         Offer memory initial = freshPosition(MAX_TICK);
-        decreaseDurationCap(1, 0.8e18);
         vm.prank(taker);
-        midnight.repay(initial.market, 2e18, taker, address(0), "");
+        midnight.repay(initial.market, 8e18, taker, address(0), "");
+        decreaseDurationCap(1, 0.9e18);
         Offer memory next = fundedDurationOffer(7 days, 4e18);
         next.group = bytes32("funded duration buy");
         next.callbackData = abi.encode(address(adapter), abi.encode(initial.market));
-        // The seven-day exposure falls from 12 to 10 during funding: still above 80%.
-        vm.expectRevert(IMidnightAdapterBase.DurationRelativeCapExceeded.selector);
+        // The seven-day exposure falls from 12 to 8 during funding: below 90%.
         take(next);
         assertEq(storedDurationAllocations(adapter)[1], 8e18);
 
-        // A six-day buy must be evaluated after removing the two units used to fund it.
         decreaseDurationCap(1, 0.6e18);
         next = fundedDurationOffer(6 days, 4e18);
         next.callbackData = abi.encode(address(adapter), abi.encode(initial.market));
         take(next);
-        assertEq(storedDurationAllocations(adapter)[1], 6e18);
-        assertEq(storedDurationAllocations(adapter)[0], 10e18);
+        assertEq(storedDurationAllocations(adapter)[1], 4e18);
+        assertEq(storedDurationAllocations(adapter)[0], 8e18);
     }
 
     /// forge-config: default.isolate = true
@@ -1586,7 +2730,7 @@ contract MidnightAdapterTest is Test {
     function testDurationCapsKeepUnsettledSalesCounted(bool longBuy) public {
         Offer memory initial = freshPosition(MAX_TICK);
         decreaseDurationCap(1, 0.8e18);
-        EagerLossCallback callback = newCallback();
+        SaleCallback callback = newCallback();
         Offer memory inner = fundedDurationOffer(longBuy ? 8 days : 6 days, 1e18);
         midnight.supplyCollateral(inner.market, 0, 2e18, address(callback));
         callback.push(address(this), abi.encodeCall(this.assertDurationAllocation, (1, 8e18)), bytes4(0));
@@ -1654,6 +2798,22 @@ contract MidnightAdapterTest is Test {
         adapter.durationAllocations(length);
     }
 
+    function testDurationAllocationsPrefix() public {
+        buy(1 days, 1e18);
+        buy(7 days, 2e18);
+        buy(30 days, 3e18);
+        buy(90 days, 4e18);
+        buy(180 days, 5e18);
+        uint256[] memory full = storedDurationAllocations(adapter);
+        for (uint256 length = 0; length <= adapter.durationsLength(); length++) {
+            uint256[] memory prefix = adapter.durationAllocations(length);
+            assertEq(prefix.length, length, "prefix length");
+            for (uint256 i = 0; i < length; i++) {
+                assertEq(prefix[i], full[i], "prefix allocation");
+            }
+        }
+    }
+
     /// @dev Returns stored exposure across all configured durations.
     function storedDurationAllocations(IMidnightAdapter target) internal view returns (uint256[] memory allocations) {
         return target.durationAllocations(target.durationsLength());
@@ -1671,6 +2831,7 @@ contract MidnightAdapterTest is Test {
     function testIds(
         uint256 collateralCount,
         uint256 maturity,
+        uint256 otherMaturity,
         address enterGate,
         address liquidatorGate,
         uint256 rcfThreshold
@@ -1678,6 +2839,9 @@ contract MidnightAdapterTest is Test {
         collateralCount = bound(collateralCount, 0, 5);
 
         Market memory market;
+        market.chainId = block.chainid;
+        market.midnight = address(midnight);
+        market.loanToken = address(loanToken);
 
         CollateralParams[] memory collateralParams = new CollateralParams[](collateralCount);
         for (uint256 i = 0; i < collateralCount; i++) {
@@ -1694,32 +2858,74 @@ contract MidnightAdapterTest is Test {
 
         bytes32[] memory ids = adapter.ids(market);
         assertEq(ids[0], adapter.adapterId());
-        assertEq(ids[1], keccak256(abi.encode("enterGate", enterGate)));
-        assertEq(ids[2], keccak256(abi.encode("liquidatorGate", liquidatorGate)));
-        assertEq(ids[3], keccak256(abi.encode("rcfThreshold", rcfThreshold)));
+        assertEq(ids[1], keccak256(familyIdData(market)));
         for (uint256 i = 0; i < market.collateralParams.length; i++) {
-            assertEq(ids[i * 2 + 4], keccak256(abi.encode("collateralToken", market.collateralParams[i].token)));
-            assertEq(
-                ids[i * 2 + 5],
-                keccak256(
-                    abi.encode(
-                        "collateralParams",
-                        market.collateralParams[i].token,
-                        market.collateralParams[i].lltv,
-                        market.collateralParams[i].liquidationCursor,
-                        market.collateralParams[i].oracle
-                    )
-                )
-            );
+            assertEq(ids[i + 2], keccak256(abi.encode("collateralToken", market.collateralParams[i].token)));
         }
 
-        assertEq(ids.length, 4 + market.collateralParams.length * 2);
+        assertEq(ids.length, 2 + market.collateralParams.length);
+
+        market.maturity = bound(otherMaturity, 1, 700 days);
+        vm.assume(market.maturity != bound(maturity, 1, 700 days));
+        assertEq(adapter.ids(market), ids, "ids do not depend on maturity");
+    }
+
+    function testFamilyIdDependsOnMarketConfig(uint256 configField, uint160 delta) public view {
+        configField = bound(configField, 0, 6);
+        delta = uint160(bound(delta, 1, type(uint160).max));
+        Market memory market = storedOffer.market;
+        bytes32[] memory originalIds = adapter.ids(market);
+
+        if (configField == 0) {
+            market.rcfThreshold ^= delta;
+        } else if (configField == 1) {
+            market.liquidatorGate = address(delta);
+        } else if (configField == 2) {
+            market.collateralParams[0].token = address(uint160(market.collateralParams[0].token) ^ delta);
+        } else if (configField == 3) {
+            market.collateralParams[0].lltv ^= delta;
+        } else if (configField == 4) {
+            market.collateralParams[0].liquidationCursor ^= delta;
+        } else if (configField == 5) {
+            market.collateralParams[0].oracle = address(uint160(market.collateralParams[0].oracle) ^ delta);
+        } else {
+            market.enterGate = address(delta);
+        }
+
+        bytes32[] memory changedIds = adapter.ids(market);
+        assertEq(changedIds.length, originalIds.length);
+        assertEq(changedIds[0], originalIds[0], "adapter id unchanged");
+        assertNotEq(changedIds[1], originalIds[1], "family includes every risk configuration field");
+        if (configField == 2) assertNotEq(changedIds[2], originalIds[2], "collateral token changed");
+        else assertEq(changedIds[2], originalIds[2], "collateral token unchanged");
+        assertEq(changedIds[3], originalIds[3], "other collateral token unchanged");
+    }
+
+    function testIdsIgnoreFixedFields(uint256 chainId, address midnightAddress, address otherLoanToken) public view {
+        Market memory market = storedOffer.market;
+        bytes32[] memory originalIds = adapter.ids(market);
+        market.chainId = chainId;
+        assertEq(adapter.ids(market), originalIds, "ids do not depend on chainId");
+        market.midnight = midnightAddress;
+        assertEq(adapter.ids(market), originalIds, "ids do not depend on midnight");
+        market.loanToken = otherLoanToken;
+        assertEq(adapter.ids(market), originalIds, "ids do not depend on loanToken");
+    }
+
+    function testFamilyIdDependsOnCollateralSet() public view {
+        Market memory market = storedOffer.market;
+        bytes32[] memory originalIds = adapter.ids(market);
+        market.collateralParams = storedSingleCollateral;
+        bytes32[] memory subsetIds = adapter.ids(market);
+        assertEq(subsetIds.length, 3);
+        assertNotEq(subsetIds[1], originalIds[1], "different collateral set");
+        assertEq(subsetIds[2], originalIds[2], "shared collateral token");
     }
 
     /* ALLOCATION UPDATES */
 
     function testMarketConfigCaps(uint256 configField) public {
-        configField = bound(configField, 0, 2);
+        configField = bound(configField, 0, 5);
         setUpRealVault();
         address gate = makeAddr("marketGate");
         vm.etch(gate, hex"01");
@@ -1728,16 +2934,27 @@ contract MidnightAdapterTest is Test {
         Offer memory offer = makeBuyOffer(7 days, 1e18, MAX_TICK);
         offer.maker = address(adapter);
         offer.ratifier = address(adapter);
-        if (configField == 0) offer.market.enterGate = gate;
-        else if (configField == 1) offer.market.liquidatorGate = gate;
-        else offer.market.rcfThreshold = 1e18;
-        midnight.supplyCollateral(offer.market, 0, 0.5e18, taker);
-        midnight.supplyCollateral(offer.market, 1, 0.5e18, taker);
+        if (configField == 0) {
+            offer.market.liquidatorGate = gate;
+        } else if (configField == 1) {
+            offer.market.rcfThreshold = 1e18;
+        } else if (configField == 2) {
+            offer.market.collateralParams[0].lltv = 0.9e18;
+            midnight.enableLltv(0.9e18);
+        } else if (configField == 3) {
+            offer.market.collateralParams[0].liquidationCursor = 0.5e18;
+            midnight.enableLiquidationCursor(0.5e18);
+        } else if (configField == 4) {
+            OracleMock oracle = new OracleMock();
+            oracle.setPrice(ORACLE_PRICE_SCALE);
+            offer.market.collateralParams[0].oracle = address(oracle);
+        } else {
+            offer.market.enterGate = gate;
+        }
+        midnight.supplyCollateral(offer.market, 0, 1e18, taker);
+        midnight.supplyCollateral(offer.market, 1, 1e18, taker);
 
-        bytes memory idData;
-        if (configField == 0) idData = abi.encode("enterGate", offer.market.enterGate);
-        else if (configField == 1) idData = abi.encode("liquidatorGate", offer.market.liquidatorGate);
-        else idData = abi.encode("rcfThreshold", offer.market.rcfThreshold);
+        bytes memory idData = familyIdData(offer.market);
         bytes memory data = ratify([offer], signerAllocator);
         vm.expectRevert(ErrorsLib.ZeroAbsoluteCap.selector);
         this.takeWithAccrual(offer, data, taker, address(0));
@@ -1758,44 +2975,105 @@ contract MidnightAdapterTest is Test {
         assertEq(realVault.allocation(keccak256(idData)), 0, "config allocation after sell");
     }
 
-    function testOnBuyAfterFullLossKeepsMarketTracked() public {
-        Offer memory first = buy(1 days, 1e18);
-        Offer memory offer = buy(7 days, 1e18);
-        Offer memory last = buy(30 days, 1e18);
-        bytes32 marketId = _marketId(offer.market);
-        setMidnightCredit(marketId, address(adapter), 0);
+    function testFamilyCapsSharedAcrossMaturities(bool relativeCap) public {
+        setUpRealVault();
+        bytes memory idData = familyIdData(storedOffer.market);
+        vm.prank(curator);
+        if (relativeCap) realVault.decreaseRelativeCap(idData, 0.15e18);
+        else realVault.decreaseAbsoluteCap(idData, 1.5e18);
 
-        offer.group = bytes32("second buy");
-        midnight.supplyCollateral(offer.market, 0, 1e18, taker);
-        midnight.supplyCollateral(offer.market, 1, 1e18, taker);
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.Buy(marketId, 1e18, 1e18, 1e18, 0);
-        take(offer);
+        Offer memory first = buyOnRealVault(7 days, 1e18);
+        Offer memory second = makeBuyOffer(30 days, 1e18, MAX_TICK);
+        second.maker = address(adapter);
+        second.ratifier = address(adapter);
+        midnight.supplyCollateral(second.market, 0, 0.5e18, taker);
+        midnight.supplyCollateral(second.market, 1, 0.5e18, taker);
+        bytes memory data = ratify([second], signerAllocator);
+        vm.expectRevert(relativeCap ? ErrorsLib.RelativeCapExceeded.selector : ErrorsLib.AbsoluteCapExceeded.selector);
+        this.takeWithAccrual(second, data, taker, address(0));
 
-        uint128 netCredit = adapter.marketData(marketId).netCredit;
-        assertEq(netCredit, 1e18, "netCredit");
-        assertEq(adapter.realAssets(), 3e18, "realAssets");
-        assertMarkets([_marketId(first.market), marketId, _marketId(last.market)]);
+        sellUnits(first.market, 0.5e18, MAX_TICK);
+        assertEq(realVault.allocation(keccak256(idData)), 0.5e18, "sale releases family cap");
+        this.takeWithAccrual(second, data, taker, address(0));
+        assertEq(realVault.allocation(keccak256(idData)), 1.5e18, "maturities share family allocation");
+
+        sellUnits(second.market, 1e18, MAX_TICK);
+        sellUnits(first.market, 0.5e18, MAX_TICK);
+        assertEq(realVault.allocation(keccak256(idData)), 0, "both maturities exited");
     }
 
-    function testOnBuyZeroUnitsAfterFullLossRemovesMarket() public {
+    function testCollateralTokenCapsSharedAcrossFamilies() public {
+        setUpRealVault();
+        Offer memory first = buyOnRealVault(7 days, 1e18);
+        bytes memory tokenIdData = abi.encode("collateralToken", storedCollaterals[0].token);
+        vm.prank(curator);
+        realVault.decreaseAbsoluteCap(tokenIdData, 1e18);
+
+        Offer memory second = makeBuyOffer(7 days, 1e18, MAX_TICK);
+        second.maker = address(adapter);
+        second.ratifier = address(adapter);
+        second.group = bytes32("other family");
+        second.market.rcfThreshold = 1e18;
+        bytes memory familyData = familyIdData(second.market);
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.increaseAbsoluteCap, (familyData, type(uint128).max)));
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.increaseRelativeCap, (familyData, 1e18)));
+        midnight.supplyCollateral(second.market, 0, 0.5e18, taker);
+        midnight.supplyCollateral(second.market, 1, 0.5e18, taker);
+        bytes memory data = ratify([second], signerAllocator);
+        vm.expectRevert(ErrorsLib.AbsoluteCapExceeded.selector);
+        this.takeWithAccrual(second, data, taker, address(0));
+
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.increaseAbsoluteCap, (tokenIdData, 2e18)));
+        this.takeWithAccrual(second, data, taker, address(0));
+        assertEq(realVault.allocation(keccak256(tokenIdData)), 2e18, "families share token allocation");
+        assertEq(realVault.allocation(keccak256(familyIdData(first.market))), 1e18, "first family allocation");
+        assertEq(realVault.allocation(keccak256(familyData)), 1e18, "second family allocation");
+
+        sellUnits(second.market, 1e18, MAX_TICK);
+        assertEq(realVault.allocation(keccak256(tokenIdData)), 1e18, "sale releases shared token cap");
+        assertEq(realVault.allocation(keccak256(familyData)), 0, "second family exited");
+    }
+
+    /// @dev Midnight still accepts takes (the loss factor is below its maximum), but the adapter's credit rounds down to 0 while its stored net credit does not change.
+    function testBuyAfterCreditRoundsToZero(bool zeroUnits) public {
         Offer memory first = buy(1 days, 1e18);
         Offer memory offer = buy(7 days, 1e18, discountTick);
         Offer memory last = buy(30 days, 1e18);
         bytes32 marketId = _marketId(offer.market);
-        setMidnightCredit(marketId, address(adapter), 0);
 
-        offer.group = bytes32("zero buy");
-        bytes memory data = ratify([offer], signerAllocator);
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.Buy(marketId, 0, 0, 0, 0);
-        vm.prank(taker);
-        midnight.take(offer, data, 0, taker, taker, address(0), "");
+        Offer memory dust = makeExternalOffer(offer.market, false, 2, MAX_TICK);
+        deal(address(loanToken), address(this), 1);
+        SafeERC20Lib.safeApprove(address(loanToken), address(midnight), type(uint256).max);
+        midnight.take(dust, "", 1, address(this), address(0), address(0), "");
+        this.realizeDefault(offer.market, 0);
+        OracleMock(storedCollaterals[0].oracle).setPrice(ORACLE_PRICE_SCALE);
+        OracleMock(storedCollaterals[1].oracle).setPrice(ORACLE_PRICE_SCALE);
+        (uint128 credit,,) = midnight.updatePositionView(offer.market, marketId, address(adapter));
+        assertEq(credit, 0, "credit rounded to zero");
+        assertLt(midnight.lossFactor(marketId), type(uint128).max, "loss factor below maximum");
+        assertEq(adapter.marketData(marketId).netCredit, offer.maxUnits, "stored net credit unchanged");
 
-        assertEq(abi.encode(adapter.marketData(marketId)), abi.encode(MarketData(0, 0, 0, 0)));
-        assertEq(adapter.totalNetCredit(), 2e18);
-        assertEq(parentVault.allocation(adapter.adapterId()), 2e18);
-        assertMarkets([_marketId(first.market), _marketId(last.market)]);
+        if (zeroUnits) {
+            offer.group = bytes32("zero buy");
+            bytes memory data = ratify([offer], signerAllocator);
+            vm.expectEmit(address(adapter));
+            emit IMidnightAdapterBase.Buy(marketId, 0, 0, 0, 0);
+            vm.prank(taker);
+            midnight.take(offer, data, 0, taker, taker, address(0), "");
+
+            assertEq(abi.encode(adapter.marketData(marketId)), abi.encode(MarketData(0, 0, 0, 0, false, false, 0)));
+            assertEq(parentVault.allocation(adapter.adapterId()), 2e18, "allocation");
+            assertMarkets([_marketId(first.market), _marketId(last.market)]);
+        } else {
+            offer.group = bytes32("second buy");
+            offer.maxUnits /= 2;
+            midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
+            midnight.supplyCollateral(offer.market, 1, offer.maxUnits, taker);
+            take(offer);
+
+            assertEq(adapter.marketData(marketId).netCredit, offer.maxUnits, "netCredit is the live credit");
+            assertMarkets([_marketId(first.market), marketId, _marketId(last.market)]);
+        }
     }
 
     function testSellClearsFirstMarketAndReactivatesSlot() public {
@@ -1822,10 +3100,13 @@ contract MidnightAdapterTest is Test {
         parentVault.setTotalAssets(1e18);
         bytes32 movedMarket = adapter.marketIds(249);
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.Sell(_marketId(soldOffer.market), 1e18, 0, 0, 0);
+        emit IMidnightAdapterBase.Sell(_marketId(soldOffer.market), 1e18, 1e18, 0, 0, type(uint128).max);
         sell(soldOffer.market, 1e18);
 
-        assertEq(abi.encode(adapter.marketData(_marketId(soldOffer.market))), abi.encode(MarketData(0, 0, 0, 0)));
+        assertEq(
+            abi.encode(adapter.marketData(_marketId(soldOffer.market))),
+            abi.encode(MarketData(0, 0, 0, 0, false, false, 0))
+        );
         assertEq(adapter.marketIdsLength(), 249, "marketIdsLength after");
         if (soldIndex < 249) assertEq(adapter.marketIds(soldIndex), movedMarket, "last market moved");
         for (uint256 i = 0; i < 249; i++) {
@@ -1848,8 +3129,7 @@ contract MidnightAdapterTest is Test {
         sellUnits(middle.market, middle.maxUnits, MAX_TICK);
         assertMarketIndex(_marketId(last.market), 1);
 
-        vm.prank(signerAllocator);
-        adapter.withdrawToVault(last.market, 0);
+        withdrawToVault(last.market, 0);
         assertMarketIndex(_marketId(last.market), 1);
 
         sellUnits(last.market, last.maxUnits / 2, MAX_TICK);
@@ -1863,24 +3143,6 @@ contract MidnightAdapterTest is Test {
         assertMarkets([_marketId(first.market), _marketId(middle.market)]);
         sellUnits(middle.market, middle.maxUnits, MAX_TICK);
         assertMarkets([_marketId(first.market)]);
-    }
-
-    function testSynchronizationUsesProvidedMarket() public {
-        Offer memory offer = makeBuyOffer(7 days, 1e18, MAX_TICK);
-        bytes32 marketId = _marketId(offer.market);
-        midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
-        midnight.supplyCollateral(offer.market, 1, offer.maxUnits, taker);
-        vm.mockCallRevert(address(midnight), abi.encodeCall(IMidnight.toMarket, (marketId)), "market refetched");
-
-        take(offer);
-        vm.clearMockedCalls();
-        vm.mockCallRevert(address(midnight), abi.encodeCall(IMidnight.toMarket, (marketId)), "market refetched");
-        sell(offer.market, 0.25e18);
-        forceDeallocate(offer.market, 0.25e18);
-        vm.prank(signerAllocator);
-        adapter.withdrawToVault(offer.market, 0);
-
-        assertEq(adapter.marketData(marketId).netCredit, 0.5e18, "synchronized without refetching the market");
     }
 
     /* MARKETS */
@@ -1917,7 +3179,7 @@ contract MidnightAdapterTest is Test {
         assertEq(adapter.realAssets(), (boughtNum - soldNum) * 1e18);
     }
 
-    function testOnBuyCanRealizeLoss() public {
+    function testBuyAfterUnsyncedLossUsesCurrentNetCredit() public {
         uint256 tick = TickLib.priceToTick(0.95e18, 4);
         uint256 duration = 7 days;
         uint256 assets = 1e18;
@@ -1930,328 +3192,192 @@ contract MidnightAdapterTest is Test {
         take(offer);
 
         uint256 paid = vaultBalanceBefore - loanToken.balanceOf(address(parentVault));
-        uint256 growth = (units - paid) * 1e18 / (units * duration);
+        uint256 rate = (units - paid) * 1e18 / (paid * duration);
         bytes32 marketId = _marketId(offer.market);
-        uint256 loss = 0.5e18;
-        stdstore.target(address(midnight))
-            .sig("credit(bytes32,address)")
-            .with_key(marketId)
-            .with_key(address(adapter))
-            .checked_write(units - loss);
+        this.realizeDefault(offer.market, ORACLE_PRICE_SCALE / 4);
+        OracleMock(storedCollaterals[0].oracle).setPrice(ORACLE_PRICE_SCALE);
+        OracleMock(storedCollaterals[1].oracle).setPrice(ORACLE_PRICE_SCALE);
+        (uint128 liveCredit, uint128 livePendingFee,) =
+            midnight.updatePositionView(offer.market, marketId, address(adapter));
+        uint256 liveNetCredit = liveCredit - livePendingFee;
+        assertLt(liveNetCredit, units, "loss realized");
 
         offer.group = bytes32("second");
         midnight.supplyCollateral(offer.market, 0, units, taker);
         midnight.supplyCollateral(offer.market, 1, units, taker);
+        vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
         take(offer);
 
-        uint256 expectedValue = 2 * units - loss - (2 * units - loss).mulDivUp(growth * duration, 1e18);
+        uint256 paid2 = vaultBalanceBefore - loanToken.balanceOf(address(parentVault));
+        uint256 amortizedValue = liveNetCredit.mulDivDown(1e18, 1e18 + rate * duration) + paid2;
+        uint256 newRate = (liveNetCredit + units - amortizedValue) * 1e18 / (amortizedValue * duration);
+        uint256 expectedValue = (liveNetCredit + units).mulDivDown(1e18, 1e18 + newRate * duration);
         assertEq(adapter.realAssets(), expectedValue);
-        uint128 marketNetCredit = adapter.marketData(marketId).netCredit;
-        assertEq(marketNetCredit, 2 * units - loss);
+        assertEq(adapter.marketData(marketId).netCredit, liveNetCredit + units);
     }
 
-    function testOnSellMaxSellRate() public {
-        uint256 price = TickLib.tickToPrice(MAX_TICK - 4);
-        uint256 maxSellRate = (1e18 - price).mulDivUp(1e18, price * 30 days);
+    function testTakeRoundingShortfallUsesInterestThatRoundsDown() public {
+        deal(address(loanToken), address(parentVault), 10);
+        Offer memory offer = buy(30 days, 10, discountTick);
+        bytes32 marketId = _marketId(offer.market);
+        assertEq(adapter.marketData(marketId).netCredit, 10);
+        assertEq(adapter.realAssets(), 9);
+        parentVault.setTotalAssets(10);
 
-        deal(address(loanToken), address(parentVault), 1e18);
-        Offer memory offer = buy(32 days, 1e18);
-        skip(2 days);
-        setMaxSellRate(offer.market, maxSellRate);
-
-        sellUnits(offer.market, 1e18, MAX_TICK - 4);
-
-        uint128 marketNetCredit = adapter.marketData(_marketId(offer.market)).netCredit;
-        assertEq(marketNetCredit, 0);
-        assertEq(adapter.realAssets(), 0);
-        assertEq(adapter.maxSellRate(keccak256(abi.encode(offer.market.collateralParams))), maxSellRate);
-    }
-
-    // Same maximum rate, reached through the allocator take path: taking a buy offer makes the adapter sell.
-    function testTakeMaxSellRate() public {
-        uint256 price = TickLib.tickToPrice(MAX_TICK - 4);
-        uint256 maxSellRate = (1e18 - price).mulDivUp(1e18, price * 30 days);
-
-        deal(address(loanToken), address(parentVault), 1e18);
-        Offer memory offer = buy(32 days, 1e18);
-        skip(2 days);
-        setMaxSellRate(offer.market, maxSellRate);
-
-        Offer memory buyOffer = makeExternalOffer(offer.market, true, 1e18, MAX_TICK - 4);
+        // Selling 5 units for 4 lowers the amortized value from 9 to 4 at the old rate, a shortfall of 1.
+        // The remaining 5 units are worth 4 in realAssets, so their 1 wei of remaining interest absorbs it.
+        Offer memory buyOffer = makeExternalOffer(offer.market, true, 5, discountTick);
         vm.prank(signerAllocator);
-        adapter.take(buyOffer, "", 1e18);
-
-        uint128 marketNetCredit = adapter.marketData(_marketId(offer.market)).netCredit;
-        assertEq(marketNetCredit, 0);
-        assertEq(adapter.realAssets(), 0);
+        adapter.take(buyOffer, "", 5, "");
+        assertEq(adapter.marketData(marketId).netCredit, 5);
+        assertEq(adapter.marketData(marketId).netRate, 0, "all remaining interest is used");
+        assertEq(adapter.realAssets(), 5);
+        assertEq(loanToken.balanceOf(address(parentVault)), 5);
     }
 
-    function testTakeRoundingShortfallFailsMaxSellRate() public {
+    function testTakeSaleRoundsValueUp() public {
         deal(address(loanToken), address(parentVault), 10);
         Offer memory offer = buy(30 days, 10, discountTick);
         assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 10);
         assertEq(adapter.realAssets(), 9);
         parentVault.setTotalAssets(10);
 
-        Offer memory buyOffer = makeExternalOffer(offer.market, true, 5, discountTick);
-        uint256 maxSellRate = uint256(1e18).mulDivUp(1, 4 * 30 days);
-        setMaxSellRate(offer.market, maxSellRate - 1);
-        vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
+        Offer memory buyOffer = makeExternalOffer(offer.market, true, 10, MAX_TICK);
         vm.prank(signerAllocator);
-        adapter.take(buyOffer, "", 5);
+        adapter.take(buyOffer, "", 10, "");
+        assertEq(adapter.realAssets(), 0);
+        assertEq(loanToken.balanceOf(address(parentVault)), 11);
+    }
 
-        setMaxSellRate(offer.market, maxSellRate);
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        vm.prank(signerAllocator);
-        adapter.take(buyOffer, "", 5);
-
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 10);
+    function testFullSaleAtAmortizedValueDoesNotUseShortfallAllowance() public {
+        deal(address(loanToken), address(parentVault), 10);
+        Offer memory offer = buy(30 days, 10, discountTick);
         assertEq(adapter.realAssets(), 9);
-        assertEq(loanToken.balanceOf(address(parentVault)), 1);
+        parentVault.setTotalAssets(10);
+        setShortfallAllowance(0);
+
+        uint256 tick = TickLib.priceToTick(0.85e18, DEFAULT_TICK_SPACING);
+        uint256 balanceBefore = loanToken.balanceOf(address(parentVault));
+        sellUnits(offer.market, 10, tick);
+
+        assertEq(loanToken.balanceOf(address(parentVault)) - balanceBefore, 9);
+        assertEq(adapter.realAssets(), 0);
     }
 
-    function testMaxSellRateUsesNetCreditAndNetProceeds(bool takerSale) public {
-        midnight.setDefaultContinuousFee(address(loanToken), MAX_CONTINUOUS_FEE);
-        for (uint256 i = 0; i <= 6; i++) {
-            midnight.setDefaultSettlementFee(address(loanToken), i, 10 * CBP);
-        }
-        Offer memory boughtOffer = buy(30 days, 1e18, discountTick);
-        bytes32 marketId = _marketId(boughtOffer.market);
-        skip(2 days);
-        midnight.updatePosition(boughtOffer.market, address(adapter));
-        uint256 soldCredit = midnight.credit(marketId, address(adapter));
-        uint256 soldNetCredit = adapter.marketData(marketId).netCredit;
-        uint256 sellerPrice = TickLib.tickToPrice(discountTick) - (takerSale ? 10 * CBP : 0);
-        uint256 sellerAssets =
-            takerSale ? soldCredit.mulDivDown(sellerPrice, 1e18) : soldCredit.mulDivUp(sellerPrice, 1e18);
-        uint256 maxSellRate = (soldNetCredit - sellerAssets).mulDivUp(1e18, sellerAssets * 28 days);
-        assertLt(soldNetCredit, soldCredit, "pending continuous fee released on sale");
-        assertLt(
-            maxSellRate, (soldCredit - sellerAssets).mulDivUp(1e18, sellerAssets * 28 days), "net rate below gross rate"
-        );
-        Offer memory offer = takerSale
-            ? makeExternalOffer(boughtOffer.market, true, 1e18, discountTick)
-            : makeSellOffer(boughtOffer.market, soldCredit, discountTick);
-        deal(address(loanToken), taker, 2e18);
-        uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
-        setMaxSellRate(offer.market, maxSellRate - 1);
+    function testBuyRoundsCarriedValueDown() public {
+        deal(address(loanToken), address(parentVault), 20);
+        Offer memory offer = buy(30 days, 10, discountTick);
+        bytes32 marketId = _marketId(offer.market);
+        uint256 rate = adapter.marketData(marketId).netRate;
+        assertEq(uint256(10).mulDivDown(1e18, 1e18 + rate * 30 days), 9);
+        assertEq(uint256(10).mulDivUp(1e18, 1e18 + rate * 30 days), 10);
+        assertEq(adapter.realAssets(), 9);
 
-        vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
-        if (takerSale) {
-            vm.prank(signerAllocator);
-            adapter.take(offer, "", soldCredit);
-        } else {
-            take(offer);
-        }
+        buyAdditionalCredit(offer.market, 10);
 
-        setMaxSellRate(offer.market, maxSellRate);
-        if (takerSale) {
-            vm.prank(signerAllocator);
-            adapter.take(offer, "", soldCredit);
-        } else {
-            take(offer);
-        }
-
-        assertEq(adapter.marketData(marketId).netCredit, 0, "position sold");
-        assertEq(loanToken.balanceOf(address(parentVault)), vaultBalanceBefore + sellerAssets, "net proceeds");
+        assertEq(loanToken.balanceOf(address(parentVault)), 1, "paid at par");
+        assertEq(adapter.marketData(marketId).netCredit, 20);
+        // The carried value counts for 9, as in realAssets, so 20 of net credit is valued at 9 + 10.
         assertEq(
-            adapter.maxSellRate(keccak256(abi.encode(offer.market.collateralParams))),
-            maxSellRate,
-            "maximum not consumed"
+            adapter.marketData(marketId).netRate,
+            uint256(1).mulDivDown(1e18, 19 * 30 days),
+            "carried value rounded down"
         );
+        assertEq(adapter.realAssets(), 19, "held plus paid");
     }
 
-    function testMaxSellRateSharedAcrossMaturitiesAndNotConsumed() public {
-        Offer memory first = buy(4 days, 2e18);
-        Offer memory second = buy(3 days, 1e18);
-        skip(2 days);
-        uint256 maxSellRate = uint256(1e18).mulDivUp(1, 2 days);
-        setMaxSellRate(first.market, maxSellRate);
+    function testShortfallRoundsTargetAmortizedValueUp() public {
+        Offer memory sold = buyAtDiscount(30 days, 100);
+        Offer memory other = buyAtDiscount(7 days, 100);
+        bytes32 soldId = _marketId(sold.market);
+        MarketData memory soldData = adapter.marketData(soldId);
+        MarketData memory otherData = adapter.marketData(_marketId(other.market));
+        uint256 ttm = soldData.maturity - block.timestamp;
+        uint256 value = uint256(90).mulDivDown(WAD, WAD + soldData.netRate * ttm);
+        uint256 totalInterest = 190 - value
+            - uint256(100).mulDivDown(WAD, WAD + otherData.netRate * (otherData.maturity - block.timestamp));
 
-        sellUnits(first.market, 0.01e18, MAX_TICK / 2);
-        sellUnits(first.market, 0.01e18, MAX_TICK / 2);
-        vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
-        sellUnits(second.market, 1e18, MAX_TICK / 2);
-
-        assertEq(adapter.marketData(_marketId(first.market)).netCredit, 1.98e18, "both sales accepted");
-        assertEq(
-            adapter.maxSellRate(keccak256(abi.encode(first.market.collateralParams))),
-            maxSellRate,
-            "maximum not consumed"
-        );
-        assertEq(adapter.marketData(_marketId(second.market)).netCredit, 1e18, "other market protected");
-        setMaxSellRate(second.market, uint256(1e18).mulDivUp(1, 1 days));
-        sellUnits(second.market, 0.01e18, MAX_TICK / 2);
-        assertEq(adapter.marketData(_marketId(second.market)).netCredit, 0.99e18, "shared maximum updated");
-    }
-
-    function testMaxSellRateIsPerCollateralParams() public {
-        Offer memory first = buy(2 days, 1e18);
-        Offer memory second = makeBuyOffer(2 days, 1e18, MAX_TICK);
-        second.market.collateralParams = storedSingleCollateral;
-        second.group = bytes32("other collaterals");
-        midnight.supplyCollateral(second.market, 0, second.maxUnits, taker);
-        take(second);
-        skip(1 days);
-        setMaxSellRate(first.market, 1);
-        setMaxSellRate(second.market, uint256(1e18).mulDivUp(1, 1 days));
-
-        sellUnits(second.market, 0.01e18, MAX_TICK / 2);
-        vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
-        sellUnits(first.market, 1e18, MAX_TICK / 2);
-
-        assertEq(adapter.marketData(_marketId(second.market)).netCredit, 0.99e18, "other collateral array reduced");
-        assertEq(adapter.marketData(_marketId(first.market)).netCredit, 1e18, "original collateral array protected");
-    }
-
-    function testMaxSellRateBoundary(uint256 duration, uint256 assets, bool unlimitedRate) public {
-        duration = bound(duration, 1, 365 days);
-        assets = bound(assets, MIN_TEST_ASSETS, MAX_TEST_ASSETS);
-        deal(storedCollaterals[0].token, address(this), 3 * assets);
-        deal(storedCollaterals[1].token, address(this), 3 * assets);
-        Offer memory offer = buy(duration, assets, MAX_TICK / 2 - DEFAULT_TICK_SPACING);
-        uint256 soldCredit = offer.maxUnits;
-        uint256 sellerAssets = soldCredit.mulDivUp(0.5e18, 1e18);
-        uint256 rate = (soldCredit - sellerAssets).mulDivUp(1e18, sellerAssets * duration);
-        deal(address(loanToken), taker, sellerAssets);
-        setMaxSellRate(offer.market, rate - 1);
-
-        vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
-        sellUnits(offer.market, soldCredit, MAX_TICK / 2);
-
-        setMaxSellRate(offer.market, unlimitedRate ? type(uint256).max : rate);
-        sellUnits(offer.market, soldCredit, MAX_TICK / 2);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 0, "rate accepted");
-    }
-
-    function testMaxSellRateUsesRemainingDuration() public {
-        Offer memory offer = buy(31 days, 2e18);
-        skip(1 days);
-        setMaxSellRate(offer.market, uint256(1e18).mulDivUp(1, 30 days));
-        sellUnits(offer.market, 0.01e18, MAX_TICK / 2);
-
-        skip(15 days);
-        vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
-        sellUnits(offer.market, 0.01e18, MAX_TICK / 2);
-
-        setMaxSellRate(offer.market, uint256(1e18).mulDivUp(1, 15 days));
-        sellUnits(offer.market, 0.01e18, MAX_TICK / 2);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 1.98e18, "remaining duration used");
-    }
-
-    function testMaxSellRateZeroPreventsBelowParSales(bool initiallySet, bool zeroProceeds, uint256 elapsed) public {
-        Offer memory offer = buy(30 days, 1e18);
-        uint256 tick = zeroProceeds ? 0 : MAX_TICK / 2;
-        if (initiallySet) {
-            setMaxSellRate(offer.market, 1);
-            if (zeroProceeds) vm.expectRevert(stdError.arithmeticError);
-            else vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
-            sellUnits(offer.market, 1e18, tick);
-            setMaxSellRate(offer.market, 0);
+        vm.recordLogs();
+        sellUnits(sold.market, 10, MAX_TICK / 2);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 shortfall;
+        for (uint256 i; i < logs.length; i++) {
+            if (logs[i].emitter == address(adapter) && logs[i].topics[0] == IMidnightAdapterBase.Sell.selector) {
+                (,,, shortfall,) = abi.decode(logs[i].data, (uint256, uint256, uint256, uint256, uint256));
+            }
         }
 
-        skip(bound(elapsed, 0, 30 days - 1));
-        if (zeroProceeds) vm.expectRevert(stdError.arithmeticError);
-        else vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
-        sellUnits(offer.market, 1e18, tick);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 1e18, "zero prevents below-par sales");
+        uint256 upTarget = value + shortfall.mulDivUp(90 - value, totalInterest);
+        uint256 downTarget = value + shortfall.mulDivDown(90 - value, totalInterest);
+        assertGt(upTarget, downTarget, "share is not exact");
+        assertEq(
+            adapter.marketData(soldId).netRate,
+            (90 - upTarget).mulDivDown(WAD, upTarget * ttm),
+            "target amortized value rounded up"
+        );
     }
 
-    function testSellMaturityBoundary(bool afterMaturity, bool zeroRate) public {
-        setShortfallParams(1e18, 0);
-        Offer memory offer = buy(30 days, 2e18);
-        setMaxSellRate(offer.market, zeroRate ? 0 : 1);
-        skip(30 days - 1);
-
-        vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
-        sellUnits(offer.market, 1e18, MAX_TICK / 2);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 2e18, "below-par sale rejected before maturity");
-        sellUnits(offer.market, 1e18, MAX_TICK);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 1e18, "par sale accepted before maturity");
-
-        skip(afterMaturity ? 2 : 1);
-        sellUnits(offer.market, 0.5e18, MAX_TICK / 2);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 0.5e18, "below-par sale accepted from maturity");
-        sellUnits(offer.market, 0.5e18, MAX_TICK);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 0, "par sale accepted from maturity");
-    }
-
-    function testSellFromMaturityChecksShortfall(bool takerSale, bool zeroProceeds, bool disableLimit, uint256 elapsed)
-        public
-    {
-        if (disableLimit) setShortfallParams(1e18, 0);
+    function testSellFromMaturityChecksMaxNetSellRate(
+        bool takerSale,
+        bool zeroProceeds,
+        bool forceSellable,
+        uint256 elapsed
+    ) public {
         Offer memory boughtOffer = buy(30 days, 1e18);
+        bytes32 marketId = _marketId(boughtOffer.market);
+        uint256 rate = adapter.marketData(marketId).netRate;
+        uint256 soldUnits = 0.5e18;
         uint256 tick = zeroProceeds ? 0 : MAX_TICK / 2;
         Offer memory offer = takerSale
-            ? makeExternalOffer(boughtOffer.market, true, 1e18, MAX_TICK)
-            : makeSellOffer(boughtOffer.market, 1e18, tick);
+            ? makeExternalOffer(boughtOffer.market, true, soldUnits, MAX_TICK)
+            : makeSellOffer(boughtOffer.market, soldUnits, tick);
         offer.tick = tick;
         offer.expiry = boughtOffer.market.maturity + 365 days;
         bytes memory data = takerSale ? bytes("") : ratify([offer], signerAllocator);
         skip(30 days + bound(elapsed, 0, 365 days));
+        if (forceSellable) setForceSellable(marketId);
         uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
+        uint256 assetsBefore = adapter.realAssets();
 
-        if (!disableLimit) vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
+        if (!forceSellable) vm.expectRevert(IMidnightAdapterBase.NetSellRateTooHigh.selector);
         if (takerSale) {
             vm.prank(signerAllocator);
-            adapter.take(offer, "", 1e18);
+            adapter.take(offer, "", soldUnits, "");
         } else {
             this.takeWithAccrual(offer, data, taker, address(0));
         }
 
-        if (disableLimit) {
-            assertEq(midnight.credit(_marketId(boughtOffer.market), address(adapter)), 0, "position sold");
-            assertEq(adapter.marketData(_marketId(boughtOffer.market)).netCredit, 0, "netCredit cleared");
-            assertEq(adapter.marketIdsLength(), 0, "market removed");
+        assertEq(adapter.marketData(marketId).netRate, rate, "rate unchanged");
+        if (forceSellable) {
+            uint256 proceeds = loanToken.balanceOf(address(parentVault)) - vaultBalanceBefore;
+            uint256 assetsAfter = adapter.realAssets();
+            uint256 shortfall = soldUnits - proceeds;
+            assertEq(midnight.credit(marketId, address(adapter)), 0.5e18, "position partially sold");
+            assertEq(adapter.marketData(marketId).netCredit, 0.5e18, "netCredit reduced");
+            assertEq(adapter.marketData(marketId).forceSellable, true, "setting retained");
+            assertEq(adapter.marketIdsLength(), 1, "market retained");
             assertEq(
-                loanToken.balanceOf(address(parentVault)),
-                vaultBalanceBefore + TickLib.tickToPrice(tick),
-                "sale proceeds"
+                assetsBefore + vaultBalanceBefore - assetsAfter - loanToken.balanceOf(address(parentVault)),
+                shortfall,
+                "shortfall realized immediately"
             );
         } else {
-            assertEq(midnight.credit(_marketId(boughtOffer.market), address(adapter)), 1e18, "position unchanged");
-            assertEq(adapter.marketData(_marketId(boughtOffer.market)).netCredit, 1e18, "netCredit unchanged");
+            assertEq(midnight.credit(marketId, address(adapter)), 1e18, "position unchanged");
+            assertEq(adapter.marketData(marketId).netCredit, 1e18, "netCredit unchanged");
+            assertEq(adapter.marketData(marketId).forceSellable, false, "setting disabled");
             assertEq(adapter.marketIdsLength(), 1, "market retained");
             assertEq(loanToken.balanceOf(address(parentVault)), vaultBalanceBefore, "vault balance unchanged");
+            assertEq(adapter.realAssets(), assetsBefore, "assets unchanged");
         }
     }
 
-    function testMaxSellRateAllowsParAndNetPremium(bool continuousFee) public {
-        if (continuousFee) midnight.setDefaultContinuousFee(address(loanToken), MAX_CONTINUOUS_FEE);
-        Offer memory offer = buy(30 days, 1e18, discountTick);
-        setMaxSellRate(offer.market, 0);
-        deal(address(loanToken), taker, offer.maxUnits);
-
-        sellUnits(offer.market, offer.maxUnits, MAX_TICK);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 0, "nonpositive rate accepted");
-    }
-
-    function testMaxSellRateZeroAllowsTakingParBuyOfferWithoutFees() public {
-        Offer memory boughtOffer = buy(30 days, 1e18);
-        bytes32 marketId = _marketId(boughtOffer.market);
-        assertEq(adapter.maxSellRate(keccak256(abi.encode(boughtOffer.market.collateralParams))), 0);
-        assertEq(midnight.settlementFee(marketId, 30 days), 0);
-        (uint128 credit, uint128 pendingFee,) =
-            midnight.updatePositionView(boughtOffer.market, marketId, address(adapter));
-        assertEq(pendingFee, 0, "no credit fee");
-        Offer memory offer = makeExternalOffer(boughtOffer.market, true, credit, MAX_TICK);
-        uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
-
-        vm.prank(signerAllocator);
-        adapter.take(offer, "", credit);
-
-        assertEq(loanToken.balanceOf(address(parentVault)), vaultBalanceBefore + credit, "par proceeds");
-        assertEq(adapter.marketData(marketId).netCredit, 0, "position sold");
-    }
-
-    function testMaxSellRateZeroAllowsTakingParBuyOfferWithReleasedCreditFee() public {
+    function testTakingParBuyOfferWithReleasedCreditFee() public {
         midnight.setDefaultContinuousFee(address(loanToken), MAX_CONTINUOUS_FEE);
         for (uint256 i = 0; i <= 6; i++) {
             midnight.setDefaultSettlementFee(address(loanToken), i, 10 * CBP);
         }
         Offer memory boughtOffer = buy(30 days, 1e18, discountTick);
         bytes32 marketId = _marketId(boughtOffer.market);
-        assertEq(adapter.maxSellRate(keccak256(abi.encode(boughtOffer.market.collateralParams))), 0);
         (uint128 credit, uint128 pendingFee,) =
             midnight.updatePositionView(boughtOffer.market, marketId, address(adapter));
         uint256 settlementFee = midnight.settlementFee(marketId, 30 days);
@@ -2262,47 +3388,22 @@ contract MidnightAdapterTest is Test {
         Offer memory offer = makeExternalOffer(boughtOffer.market, true, credit, MAX_TICK);
         uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
 
-        vm.prank(signerAllocator);
-        adapter.take(offer, "", credit);
+        uint256 snapshot = vm.snapshotState();
+        vm.prank(address(adapter));
+        (uint256 midnightBuyerAssets, uint256 midnightSellerAssets) =
+            midnight.take(offer, "", credit, address(adapter), address(adapter), address(adapter), "");
+        vm.revertToStateAndDelete(snapshot);
 
+        vm.prank(signerAllocator);
+        (uint256 returnedBuyerAssets, uint256 returnedSellerAssets) = adapter.take(offer, "", credit, "");
+
+        assertGt(midnightBuyerAssets, midnightSellerAssets, "buyer pays settlement fee");
+        assertEq(returnedBuyerAssets, midnightBuyerAssets, "buyer assets");
+        assertEq(returnedSellerAssets, midnightSellerAssets, "seller assets");
         assertEq(loanToken.balanceOf(address(parentVault)), vaultBalanceBefore + sellerAssets, "net proceeds");
         assertEq(adapter.marketData(marketId).netCredit, 0, "position sold");
         (, uint128 remainingPendingFee,) = midnight.updatePositionView(boughtOffer.market, marketId, address(adapter));
         assertEq(remainingPendingFee, 0, "credit fee released");
-    }
-
-    function testMaxSellRateZeroWithSettlementFee(bool continuousFee) public {
-        if (continuousFee) midnight.setDefaultContinuousFee(address(loanToken), MAX_CONTINUOUS_FEE);
-        for (uint256 i = 0; i <= 6; i++) {
-            midnight.setDefaultSettlementFee(address(loanToken), i, 10 * CBP);
-        }
-        Offer memory boughtOffer = buy(30 days, 1e18, discountTick);
-        Offer memory offer = makeExternalOffer(boughtOffer.market, true, boughtOffer.maxUnits, MAX_TICK);
-
-        if (!continuousFee) vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
-        vm.prank(signerAllocator);
-        adapter.take(offer, "", boughtOffer.maxUnits);
-
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, continuousFee ? 0 : boughtOffer.maxUnits);
-    }
-
-    function testOutOfOrderInsertsStayTracked() public {
-        Offer memory first = buy(3, 1e18);
-        Offer memory second = buy(1, 1e18);
-        Offer memory third = buy(2, 1e18);
-
-        assertMarkets([_marketId(first.market), _marketId(second.market), _marketId(third.market)]);
-    }
-
-    function testMiddleMarketRemoval() public {
-        Offer memory smallest = buy(1, 1e18);
-        Offer memory middle = buy(2, 1e18);
-        Offer memory largest = buy(3, 1e18);
-
-        parentVault.setTotalAssets(1e18);
-        sell(middle.market, 1e18);
-
-        assertMarkets([_marketId(smallest.market), _marketId(largest.market)]);
     }
 
     function testMaturedMarketsRemainTracked() public {
@@ -2311,30 +3412,6 @@ contract MidnightAdapterTest is Test {
         skip(3);
         assertEq(adapter.realAssets(), 2e18, "realAssets");
         assertMarkets([_marketId(first.market), _marketId(second.market)]);
-    }
-
-    function testTwoMarketsSharingMaturity(uint256 assetsA, uint256 assetsB) public {
-        assetsA = bound(assetsA, 1, 100_000e18) * 2;
-        assetsB = bound(assetsB, 1, 100_000e18) * 2;
-
-        address oracleC = address(new OracleMock());
-        OracleMock(oracleC).setPrice(ORACLE_PRICE_SCALE);
-
-        Offer memory offerA = buy(0, assetsA);
-
-        Offer memory offerB = makeBuyOffer(0, assetsB, MAX_TICK);
-        offerB.market.collateralParams[0].oracle = oracleC;
-        offerB.group = bytes32("B");
-        midnight.supplyCollateral(offerB.market, 0, assetsB / 2, taker);
-        midnight.supplyCollateral(offerB.market, 1, assetsB / 2, taker);
-        take(offerB);
-
-        uint128 netCreditA = adapter.marketData(_marketId(offerA.market)).netCredit;
-        uint128 netCreditB = adapter.marketData(_marketId(offerB.market)).netCredit;
-        assertEq(netCreditA, assetsA, "netCredit A");
-        assertEq(netCreditB, assetsB, "netCredit B");
-        assertEq(adapter.realAssets(), assetsA + assetsB, "realAssets");
-        assertMarkets([_marketId(offerA.market), _marketId(offerB.market)]);
     }
 
     function testSecondBuyOnSameMarketDoesNotReinsert() public {
@@ -2356,8 +3433,9 @@ contract MidnightAdapterTest is Test {
         vm.prank(taker);
         midnight.take(offer, data, 0, taker, taker, address(0), "");
 
-        assertEq(abi.encode(adapter.marketData(_marketId(offer.market))), abi.encode(MarketData(0, 0, 0, 0)));
-        assertEq(adapter.totalNetCredit(), 1e18);
+        assertEq(
+            abi.encode(adapter.marketData(_marketId(offer.market))), abi.encode(MarketData(0, 0, 0, 0, false, false, 0))
+        );
         assertEq(parentVault.allocation(adapter.adapterId()), 1e18);
         assertMarkets([_marketId(first.market)]);
     }
@@ -2369,22 +3447,38 @@ contract MidnightAdapterTest is Test {
         vm.expectEmit(address(adapter));
         emit IMidnightAdapterBase.Buy(_marketId(offer.market), 1e18, 1e18, 1e18, 0);
         take(offer);
+        assertGe(loanToken.allowance(address(adapter), address(midnight)), type(uint96).max / 2, "midnight allowance");
+        assertEq(loanToken.allowance(address(adapter), address(parentVault)), 0);
+    }
+
+    function testMakerBuyRestoresLowMidnightAllowance() public {
+        Offer memory offer = makeBuyOffer(7 days, 1e18, MAX_TICK);
+        midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
+        midnight.supplyCollateral(offer.market, 1, offer.maxUnits, taker);
+
+        vm.prank(address(adapter));
+        SafeERC20Lib.safeApprove(address(loanToken), address(midnight), 0);
+
+        vm.prank(address(adapter));
+        SafeERC20Lib.safeApprove(address(loanToken), address(midnight), 1);
+
+        take(offer);
+
+        assertGe(loanToken.allowance(address(adapter), address(midnight)), type(uint96).max / 2, "midnight allowance");
     }
 
     /* ACCRUAL */
 
-    function testPurchaseDiscountAccruesLinearly() public {
+    function testPurchaseDiscountAccruesAtConstantRate() public {
         uint256 duration = 30 days;
         uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
         Offer memory offer = buy(duration, 1e18, discountTick);
         uint256 paid = vaultBalanceBefore - loanToken.balanceOf(address(parentVault));
         uint256 interest = offer.maxUnits - paid;
         assertGt(interest, 0, "bought at a discount");
-        uint256 growth = interest * 1e18 / (uint256(offer.maxUnits) * duration);
+        uint256 rate = interest * 1e18 / (paid * duration);
 
-        assertEq(
-            adapter.realAssets(), offer.maxUnits - uint256(offer.maxUnits).mulDivUp(growth * duration, 1e18), "at buy"
-        );
+        assertEq(adapter.realAssets(), uint256(offer.maxUnits).mulDivDown(1e18, 1e18 + rate * duration), "at buy");
         assertGe(adapter.realAssets(), paid, "rounding is realized immediately");
         assertLt(
             adapter.realAssets() - paid, uint256(offer.maxUnits).mulDivUp(duration, 1e18), "initial rounding is bounded"
@@ -2392,7 +3486,7 @@ contract MidnightAdapterTest is Test {
         skip(duration / 3);
         assertEq(
             adapter.realAssets(),
-            offer.maxUnits - uint256(offer.maxUnits).mulDivUp(growth * (2 * duration / 3), 1e18),
+            uint256(offer.maxUnits).mulDivDown(1e18, 1e18 + rate * (2 * duration / 3)),
             "a third of the way"
         );
         skip(2 * duration / 3);
@@ -2405,7 +3499,7 @@ contract MidnightAdapterTest is Test {
         uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
         Offer memory first = buy(30 days, 1e18, discountTick);
         uint256 firstPaid = vaultBalanceBefore - loanToken.balanceOf(address(parentVault));
-        uint256 firstGrowth = (first.maxUnits - firstPaid) * 1e18 / (uint256(first.maxUnits) * 30 days);
+        uint256 firstRate = (first.maxUnits - firstPaid) * 1e18 / (firstPaid * 30 days);
         skip(15 days);
         uint256 valueBefore = adapter.realAssets();
         vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
@@ -2419,15 +3513,15 @@ contract MidnightAdapterTest is Test {
 
         uint256 paid = vaultBalanceBefore - loanToken.balanceOf(address(parentVault));
         uint256 totalNetCredit = uint256(first.maxUnits) + second.maxUnits;
-        uint256 addedAssetsWadPerSecond = (second.maxUnits - paid).mulDivDown(1e18, 15 days);
-        uint256 growth = (first.maxUnits * firstGrowth + addedAssetsWadPerSecond) / totalNetCredit;
-        uint256 valueAfter = totalNetCredit - totalNetCredit.mulDivUp(growth * 15 days, 1e18);
-        assertEq(adapter.realAssets(), valueAfter, "second purchase updates growth");
+        uint256 amortizedValue = uint256(first.maxUnits).mulDivDown(1e18, 1e18 + firstRate * 15 days) + paid;
+        uint256 rate = (totalNetCredit - amortizedValue) * 1e18 / (amortizedValue * 15 days);
+        uint256 valueAfter = totalNetCredit.mulDivDown(1e18, 1e18 + rate * 15 days);
+        assertEq(adapter.realAssets(), valueAfter, "second purchase updates the rate");
         assertGe(valueAfter, valueBefore + paid, "rounding is realized immediately");
         skip(15 days / 2);
         assertEq(
             adapter.realAssets(),
-            totalNetCredit - totalNetCredit.mulDivUp(growth * (15 days / 2), 1e18),
+            totalNetCredit.mulDivDown(1e18, 1e18 + rate * (15 days / 2)),
             "combined discount accrues"
         );
         skip(15 days / 2);
@@ -2438,36 +3532,21 @@ contract MidnightAdapterTest is Test {
         uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
         Offer memory offer = buy(30 days, 1e18, discountTick);
         uint256 paid = vaultBalanceBefore - loanToken.balanceOf(address(parentVault));
-        uint256 growth = (offer.maxUnits - paid) * 1e18 / (uint256(offer.maxUnits) * 30 days);
+        uint256 rate = (offer.maxUnits - paid) * 1e18 / (paid * 30 days);
         skip(1 days);
         uint256 valueBefore = adapter.realAssets();
 
-        uint256 allowance = uint256(offer.maxUnits).mulDivDown(adapter.maxShortfallRatio(), 1e18);
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.WithdrawToVault(_marketId(offer.market), 0, offer.maxUnits, allowance);
-        vm.prank(signerAllocator);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), allowance);
+        emit IMidnightAdapterBase.WithdrawToVault(_marketId(offer.market), 0, offer.maxUnits);
+        withdrawToVault(offer.market, 0);
         assertEq(adapter.realAssets(), valueBefore, "no discount realized by synchronization");
 
         skip(1 days);
-        uint256 expectedValue = offer.maxUnits - uint256(offer.maxUnits).mulDivUp(growth * 28 days, 1e18);
-        assertEq(adapter.realAssets(), expectedValue, "growth unchanged by synchronization");
+        uint256 expectedValue = uint256(offer.maxUnits).mulDivDown(1e18, 1e18 + rate * 28 days);
+        assertEq(adapter.realAssets(), expectedValue, "rate unchanged by synchronization");
     }
 
-    function testSaleAboveMaxSellRateReverts() public {
-        deal(address(loanToken), address(parentVault), 1e18);
-        Offer memory offer = buy(30 days, 1e18, discountTick);
-        parentVault.setTotalAssets(1e18);
-        uint256 sellTick = TickLib.priceToTick(0.93e18, DEFAULT_TICK_SPACING);
-
-        uint256 price = TickLib.tickToPrice(discountTick);
-        setMaxSellRate(offer.market, (1e18 - price).mulDivUp(1e18, price * 30 days));
-        vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
-        sellUnits(offer.market, offer.maxUnits / 2, sellTick);
-    }
-
-    function testSaleAtAmortizedCostAfterDefault() public {
+    function testShortfallAllowanceAllowsSaleAtAmortizedValue() public {
         deal(address(loanToken), address(parentVault), 1e18);
         Offer memory offer = buy(30 days, 1e18, discountTick);
         parentVault.setTotalAssets(1e18);
@@ -2475,19 +3554,27 @@ contract MidnightAdapterTest is Test {
         OracleMock(storedCollaterals[0].oracle).setPrice(ORACLE_PRICE_SCALE / 4);
         OracleMock(storedCollaterals[1].oracle).setPrice(ORACLE_PRICE_SCALE / 4);
         midnight.liquidate(offer.market, 0, 0, 0, taker, false, address(this), address(0), "");
-        (uint128 credit,,) = midnight.updatePositionView(offer.market, _marketId(offer.market), address(adapter));
+        (uint128 credit, uint128 pendingFee,) =
+            midnight.updatePositionView(offer.market, _marketId(offer.market), address(adapter));
 
-        // Round up to a tick covering the amortized value, including growth-rounding dust.
-        uint256 sellTick = TickLib.priceToTick(adapter.realAssets().mulDivUp(1e18, credit), DEFAULT_TICK_SPACING);
+        // Round up to a tick covering the amortized value, including rate-rounding dust.
+        uint256 sellTick =
+            TickLib.priceToTick(adapter.realAssets().mulDivUp(1e18, credit - pendingFee), DEFAULT_TICK_SPACING);
+        assertLt(sellTick, MAX_TICK, "below par");
         parentVault.setTotalAssets(adapter.realAssets() + loanToken.balanceOf(address(parentVault)));
-        vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
-        sellUnits(offer.market, credit, sellTick);
+        uint256 rate = adapter.marketData(_marketId(offer.market)).netRate;
+        uint256 assetsBefore = adapter.realAssets();
+        setShortfallAllowance(0);
+        sellUnits(offer.market, credit / 2, sellTick);
 
-        setMaxSellRate(offer.market, type(uint256).max);
-        sellUnits(offer.market, credit, sellTick);
-
-        assertGe(loanToken.balanceOf(address(parentVault)), parentVault.totalAssets(), "vault assets covered");
-        assertEq(adapter.realAssets(), 0, "position sold");
+        assertGe(
+            loanToken.balanceOf(address(parentVault)) + adapter.realAssets(),
+            parentVault.totalAssets(),
+            "vault assets covered"
+        );
+        assertLt(adapter.realAssets(), assetsBefore, "position partially sold");
+        assertGt(adapter.realAssets(), 0, "position remains");
+        assertEq(adapter.marketData(_marketId(offer.market)).netRate, rate, "rate unchanged");
         assertLt(loanToken.balanceOf(address(parentVault)), 1e18, "market loss remains");
     }
 
@@ -2527,6 +3614,8 @@ contract MidnightAdapterTest is Test {
 
         assertEq(adapter.realAssets(), 0, "realAssets");
         assertEq(adapter.marketIdsLength(), 0, "marketIdsLength");
+        assertGe(loanToken.allowance(address(adapter), address(parentVault)), type(uint96).max / 2, "vault allowance");
+        assertGe(loanToken.allowance(address(adapter), address(midnight)), type(uint96).max / 2, "midnight allowance");
     }
 
     function testRealAssetsUsesCachedNetCredit(uint256 elapsed) public {
@@ -2537,19 +3626,24 @@ contract MidnightAdapterTest is Test {
         bytes32 marketId = _marketId(offer.market);
         uint128 netCredit = adapter.marketData(marketId).netCredit;
         uint256 paid = vaultBalanceBefore - loanToken.balanceOf(address(parentVault));
-        uint256 growth = (netCredit - paid) * 1e18 / (uint256(netCredit) * 30 days);
+        uint256 rate = (netCredit - paid) * 1e18 / (paid * 30 days);
 
         skip(elapsed);
         (uint128 credit, uint128 pendingFee,) = midnight.updatePosition(offer.market, address(adapter));
         assertEq(credit - pendingFee, netCredit, "continuous fees preserve net credit");
 
-        vm.mockCallRevert(address(midnight), abi.encodeCall(IMidnight.toMarket, (marketId)), "position read");
+        vm.mockCallRevert(
+            address(midnight), abi.encodeWithSelector(IMidnight.updatePositionView.selector), "position read"
+        );
         uint256 timeToMaturity = offer.market.maturity.zeroFloorSub(block.timestamp);
         assertEq(
-            adapter.realAssets(),
-            netCredit - uint256(netCredit).mulDivUp(growth * timeToMaturity, 1e18),
-            "growth unchanged by fee accrual"
+            adapter.realAssets(), uint256(netCredit).mulDivDown(1e18, 1e18 + rate * timeToMaturity), "cached net credit"
         );
+
+        // A loss-factor change makes realAssets fall back to reading Midnight.
+        this.realizeDefault(offer.market, ORACLE_PRICE_SCALE / 4);
+        vm.expectRevert("position read");
+        adapter.realAssets();
     }
 
     function testCurrentNetCreditMatchesMidnight(
@@ -2560,7 +3654,8 @@ contract MidnightAdapterTest is Test {
         uint256 elapsed
     ) public {
         pendingFee = uint128(bound(pendingFee, 0, credit));
-        lossFactor = uint128(bound(lossFactor, lastLossFactor, type(uint128).max));
+        // A loss factor equal to the cached one (0) would make realAssets skip Midnight.
+        lossFactor = uint128(bound(lossFactor, lastLossFactor > 0 ? lastLossFactor : 1, type(uint128).max));
         elapsed = bound(elapsed, 0, 60 days);
         Offer memory offer = buy(30 days, 1e18, MAX_TICK);
         bytes32 marketId = _marketId(offer.market);
@@ -2602,22 +3697,22 @@ contract MidnightAdapterTest is Test {
         Offer memory offer = buy(30 days, units, discountTick);
         uint128 netCredit = adapter.marketData(_marketId(offer.market)).netCredit;
         uint256 paid = vaultBalanceBefore - loanToken.balanceOf(address(parentVault));
-        uint256 growth = (netCredit - paid) * 1e18 / (uint256(netCredit) * 30 days);
+        uint256 rate = (netCredit - paid) * 1e18 / (paid * 30 days);
 
         skip(elapsed);
-        assertCurrentNetCredit(offer.market, growth);
+        assertCurrentNetCredit(offer.market, rate);
 
         uint256 price = fullLoss ? 0 : ORACLE_PRICE_SCALE / 4;
         OracleMock(storedCollaterals[0].oracle).setPrice(price);
         OracleMock(storedCollaterals[1].oracle).setPrice(price);
         midnight.liquidate(offer.market, 0, 0, 0, taker, false, address(this), address(0), "");
-        assertCurrentNetCredit(offer.market, growth);
+        assertCurrentNetCredit(offer.market, rate);
 
         midnight.updatePosition(offer.market, address(adapter));
-        assertCurrentNetCredit(offer.market, growth);
+        assertCurrentNetCredit(offer.market, rate);
 
         skip(30 days);
-        assertCurrentNetCredit(offer.market, growth);
+        assertCurrentNetCredit(offer.market, rate);
     }
 
     function testRealAssetsLossFallbackAndCacheSynchronization(uint256 units) public {
@@ -2628,7 +3723,7 @@ contract MidnightAdapterTest is Test {
         bytes32 marketId = _marketId(offer.market);
         uint128 oldNetCredit = adapter.marketData(marketId).netCredit;
         uint256 paid = vaultBalanceBefore - loanToken.balanceOf(address(parentVault));
-        uint256 growth = (oldNetCredit - paid) * 1e18 / (uint256(oldNetCredit) * 30 days);
+        uint256 rate = (oldNetCredit - paid) * 1e18 / (paid * 30 days);
         skip(15 days);
 
         OracleMock(storedCollaterals[0].oracle).setPrice(ORACLE_PRICE_SCALE / 4);
@@ -2636,7 +3731,7 @@ contract MidnightAdapterTest is Test {
         midnight.liquidate(offer.market, 0, 0, 0, taker, false, address(this), address(0), "");
 
         (uint128 credit, uint128 pendingFee,) = midnight.updatePositionView(offer.market, marketId, address(adapter));
-        uint256 expectedValue = credit - pendingFee - uint256(credit - pendingFee).mulDivUp(growth * 15 days, 1e18);
+        uint256 expectedValue = uint256(credit - pendingFee).mulDivDown(1e18, 1e18 + rate * 15 days);
         assertLt(credit - pendingFee, oldNetCredit, "loss realized");
         assertEq(adapter.realAssets(), expectedValue, "exact loss-adjusted amortized value");
         assertEq(adapter.marketData(marketId).netCredit, oldNetCredit, "view does not update the cache");
@@ -2644,21 +3739,15 @@ contract MidnightAdapterTest is Test {
         midnight.updatePosition(offer.market, address(adapter));
         assertEq(adapter.realAssets(), expectedValue, "permissionless position update");
 
-        uint256 allowance = uint256(oldNetCredit).mulDivDown(adapter.maxShortfallRatio(), 1e18);
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.WithdrawToVault(marketId, 0, credit - pendingFee, allowance);
-        vm.prank(signerAllocator);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), allowance);
-        vm.mockCallRevert(address(midnight), abi.encodeCall(IMidnight.toMarket, (marketId)), "position read");
-        assertEq(adapter.realAssets(), expectedValue, "cached after synchronization");
-
-        vm.record();
-        assertEq(adapter.marketData(marketId).netCredit, credit - pendingFee, "netCredit");
-        (bytes32[] memory reads,) = vm.accesses(address(adapter));
-        assertEq(reads.length, 1, "one cache slot");
-        uint256 packed = uint256(vm.load(address(adapter), reads[0]));
-        assertEq(uint128(packed), credit - pendingFee, "packed net credit");
+        emit IMidnightAdapterBase.WithdrawToVault(marketId, 0, credit - pendingFee);
+        withdrawToVault(offer.market, 0);
+        vm.mockCallRevert(
+            address(midnight), abi.encodeWithSelector(IMidnight.updatePositionView.selector), "position read"
+        );
+        assertGt(midnight.lossFactor(marketId), 0, "bad debt keeps fallback active");
+        vm.expectRevert("position read");
+        adapter.realAssets();
     }
 
     function testLossBeforeMaturityIsVisibleWithoutPing() public {
@@ -2684,7 +3773,7 @@ contract MidnightAdapterTest is Test {
     }
 
     function testRealAssetsSeesLossesAcrossMaturities() public {
-        Offer[3] memory offers = [buy(0, 1e18), buy(7 days, 1e18), buy(30 days, 1e18)];
+        Offer[3] memory offers = [buy(1, 1e18), buy(7 days, 1e18), buy(30 days, 1e18)];
         OracleMock(storedCollaterals[0].oracle).setPrice(ORACLE_PRICE_SCALE / 4);
         OracleMock(storedCollaterals[1].oracle).setPrice(ORACLE_PRICE_SCALE / 4);
         skip(1);
@@ -2711,9 +3800,8 @@ contract MidnightAdapterTest is Test {
         assertEq(adapter.marketIdsLength(), 1, "market still tracked");
 
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.WithdrawToVault(marketId, 0, 0, 0);
-        vm.prank(signerAllocator);
-        adapter.withdrawToVault(offer.market, 0);
+        emit IMidnightAdapterBase.WithdrawToVault(marketId, 0, 0);
+        withdrawToVault(offer.market, 0);
 
         assertEq(adapter.marketIdsLength(), 0, "market removed");
         assertEq(adapter.marketData(marketId).netCredit, 0, "netCredit");
@@ -2736,7 +3824,7 @@ contract MidnightAdapterTest is Test {
         // The fee accrues out of the credit and of the pending fee alike, so the net credit does not move.
         skip(duration / 2);
         uint256 valueBefore = adapter.realAssets();
-        adapter.withdrawToVault(offer.market, 0);
+        withdrawToVault(offer.market, 0);
         assertLt(midnight.pendingFee(marketId, address(adapter)), pendingFee, "fee accrued");
         uint128 netCreditAfter = adapter.marketData(marketId).netCredit;
         assertEq(netCreditAfter, netCredit, "net credit unchanged");
@@ -2757,7 +3845,7 @@ contract MidnightAdapterTest is Test {
     }
 
     function testBuyPostMaturityReverts(uint256 elapsed) public {
-        elapsed = bound(elapsed, 1, 365 days);
+        elapsed = bound(elapsed, 0, 365 days);
         Offer memory offer = makeBuyOffer(30 days, 1e18, MAX_TICK);
         offer.expiry = type(uint256).max;
         // The taker needs credit to sell: Midnight itself refuses new debt after maturity.
@@ -2771,50 +3859,95 @@ contract MidnightAdapterTest is Test {
         take(offer);
     }
 
-    function testForceDeallocateWithSettlementFee(uint256 assets, uint256 feeCbp) public {
+    /// @dev Distinct fees per time-to-maturity bucket, each within its bucket's max, before and after maturity.
+    function testForceDeallocateWithSettlementFee(uint256 assets, uint256 feeCbp, uint256 elapsed) public {
         assets = bound(assets, 1, 1e18);
         feeCbp = bound(feeCbp, 0, MAX_SETTLEMENT_FEE_0_DAYS / CBP);
+        elapsed = bound(elapsed, 1, 8 days);
         for (uint256 i = 0; i <= 6; i++) {
-            midnight.setDefaultSettlementFee(address(loanToken), i, feeCbp * CBP);
+            midnight.setDefaultSettlementFee(address(loanToken), i, feeCbp * CBP * (i == 0 ? 1 : i));
         }
         Offer memory offer = buy(7 days, 1e18);
-        skip(1);
+        skip(elapsed);
+        bytes32 marketId = _marketId(offer.market);
         uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
         uint256 claimableFeeBefore = midnight.claimableSettlementFee(address(loanToken));
-        uint256 settlementFee = assets.mulDivUp(feeCbp * CBP, 1e18);
-        deal(address(loanToken), address(this), settlementFee);
+        uint256 settlementFee = assets.mulDivUp(
+            midnight.settlementFee(marketId, offer.market.maturity.zeroFloorSub(block.timestamp)), 1e18
+        );
+        deal(address(loanToken), address(this), assets + settlementFee);
 
         forceDeallocate(offer.market, assets);
 
         assertEq(loanToken.balanceOf(address(parentVault)), vaultBalanceBefore + assets, "vault balance");
-        uint128 netCredit = adapter.marketData(_marketId(offer.market)).netCredit;
-        assertEq(netCredit, 1e18 - assets, "netCredit");
-        assertEq(loanToken.balanceOf(address(this)), 0, "caller paid settlement fee");
-        assertEq(loanToken.allowance(address(this), address(adapter)), 0, "exact allowance consumed");
+        assertEq(adapter.marketData(marketId).netCredit, 1e18 - assets, "netCredit");
+        assertEq(midnight.credit(marketId, address(this)), assets, "caller got the credit");
+        assertEq(loanToken.balanceOf(address(this)), 0, "caller paid the credit value and the settlement fee");
         assertEq(loanToken.balanceOf(address(adapter)), 0, "adapter balance");
         assertEq(
             midnight.claimableSettlementFee(address(loanToken)), claimableFeeBefore + settlementFee, "settlement fee"
         );
     }
 
-    function testForceDeallocateWithSettlementFeeReverts(bool funded) public {
+    function testForceDeallocateRestoresMidnightAllowance() public {
+        for (uint256 i = 0; i <= 6; i++) {
+            midnight.setDefaultSettlementFee(address(loanToken), i, 10 * CBP);
+        }
+        Offer memory offer = buy(7 days, 1e18);
+        bytes32 marketId = _marketId(offer.market);
+        skip(1);
+        uint256 assets = 0.5e18;
+        uint256 settlementFee = assets.mulDivUp(10 * CBP, 1e18);
+        deal(address(loanToken), address(this), assets + settlementFee);
+        vm.prank(address(adapter));
+        SafeERC20Lib.safeApprove(address(loanToken), address(midnight), 0);
+        uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
+        uint256 claimableFeeBefore = midnight.claimableSettlementFee(address(loanToken));
+
+        forceDeallocate(offer.market, assets);
+
+        assertEq(loanToken.balanceOf(address(parentVault)), vaultBalanceBefore + assets, "vault balance");
+        assertEq(adapter.marketData(marketId).netCredit, 1e18 - assets, "netCredit");
+        assertEq(loanToken.balanceOf(address(this)), 0, "caller paid credit value and settlement fee");
+        assertEq(loanToken.balanceOf(address(adapter)), 0, "adapter balance");
+        assertEq(
+            midnight.claimableSettlementFee(address(loanToken)), claimableFeeBefore + settlementFee, "settlement fee"
+        );
+    }
+
+    /// @dev Funded: no allowance. Not funded: the allowance from setUp, no balance.
+    function testForceDeallocateCallerMustPay(bool funded) public {
+        Offer memory boughtOffer = buy(7 days, 1e18);
+        bytes32 marketId = _marketId(boughtOffer.market);
+        uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
+        if (funded) {
+            deal(address(loanToken), address(this), 0.5e18);
+            SafeERC20Lib.safeApprove(address(loanToken), address(adapter), 0);
+        }
+
+        vm.expectRevert(
+            loanTokenType == 1 ? ErrorsLib.TransferFromReturnedFalse.selector : ErrorsLib.TransferFromReverted.selector
+        );
+        forceDeallocate(boughtOffer.market, 0.5e18);
+
+        assertEq(adapter.marketData(marketId).netCredit, 1e18, "netCredit unchanged");
+        assertEq(midnight.credit(marketId, address(adapter)), 1e18, "sale reverted");
+        assertEq(loanToken.balanceOf(address(parentVault)), vaultBalanceBefore, "vault balance unchanged");
+    }
+
+    /// @dev The settlement fee is pulled from the caller with the credit value, before the take.
+    function testForceDeallocateCallerMustPaySettlementFee() public {
         for (uint256 i = 0; i <= 6; i++) {
             midnight.setDefaultSettlementFee(address(loanToken), i, 10 * CBP);
         }
         Offer memory boughtOffer = buy(7 days, 1e18);
-        (Offer memory offer, bytes32 root_) = makeForceDeallocateOffer(boughtOffer.market, 0.5e18);
-        uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
-        if (funded) deal(address(loanToken), address(this), 0.5e18);
-        else loanToken.approve(address(adapter), type(uint256).max);
+        skip(1);
+        deal(address(loanToken), address(this), 0.5e18);
 
-        vm.expectRevert(ErrorsLib.TransferFromReverted.selector);
-        parentVault.forceDeallocate(
-            address(adapter), abi.encode(offer, abi.encode(root_, 0, proof([offer]))), 0.5e18, address(this)
+        vm.expectRevert(
+            loanTokenType == 1 ? ErrorsLib.TransferFromReturnedFalse.selector : ErrorsLib.TransferFromReverted.selector
         );
-
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 1e18, "netCredit unchanged");
-        assertEq(midnight.credit(_marketId(offer.market), address(adapter)), 1e18, "sale reverted");
-        assertEq(loanToken.balanceOf(address(parentVault)), vaultBalanceBefore, "vault balance unchanged");
+        forceDeallocate(boughtOffer.market, 0.5e18);
     }
 
     /// forge-config: default.isolate = true
@@ -2824,30 +3957,636 @@ contract MidnightAdapterTest is Test {
             midnight.setDefaultSettlementFee(address(loanToken), i, 10 * CBP);
         }
         Offer memory boughtOffer = buyOnRealVault(7 days, 1e18);
+        bytes32 marketId = _marketId(boughtOffer.market);
         skip(1);
-        (Offer memory offer, bytes32 root_) = makeForceDeallocateOffer(boughtOffer.market, 0.5e18);
         uint256 settlementFee = uint256(0.5e18).mulDivUp(10 * CBP, 1e18);
+        realVault.transfer(taker, 1);
         uint256 sharesBefore = realVault.balanceOf(address(this));
         uint256 expectedPenaltyShares = realVault.previewWithdraw(0.01e18);
         realVault.approve(taker, expectedPenaltyShares);
-        deal(address(loanToken), taker, settlementFee);
+        deal(address(loanToken), taker, 0.5e18 + settlementFee);
         vm.startPrank(taker);
-        loanToken.approve(address(adapter), 0.5e18);
+        SafeERC20Lib.safeApprove(address(loanToken), address(adapter), 0.5e18 + settlementFee);
+        midnight.setIsAuthorized(address(adapter), true, taker);
 
-        uint256 penaltyShares = realVault.forceDeallocate(
-            address(adapter), abi.encode(offer, abi.encode(root_, 0, proof([offer]))), 0.5e18, address(this)
-        );
+        uint256 penaltyShares =
+            realVault.forceDeallocate(address(adapter), abi.encode(boughtOffer.market, taker), 0.5e18, address(this));
         vm.stopPrank();
 
         assertEq(penaltyShares, expectedPenaltyShares, "penalty shares");
         assertEq(realVault.balanceOf(address(this)), sharesBefore - penaltyShares, "penalty charged to onBehalf");
-        assertEq(loanToken.balanceOf(taker), 0, "settlement fee charged to caller");
+        assertEq(loanToken.balanceOf(taker), 0, "credit value and settlement fee charged to caller");
+        assertEq(midnight.debt(marketId, taker), 0.5e18, "bought credit repaid the caller's debt");
         assertEq(loanToken.balanceOf(address(this)), 0, "onBehalf token balance");
         assertEq(loanToken.balanceOf(address(adapter)), 0, "adapter balance");
         assertEq(loanToken.balanceOf(address(realVault)), 9.5e18, "vault balance");
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 0.5e18, "netCredit");
+        assertEq(adapter.marketData(marketId).netCredit, 0.5e18, "netCredit");
         assertEq(realVault.allocation(adapter.adapterId()), 0.5e18, "allocation");
         assertEq(realVault.totalAssets(), 10e18 - 0.01e18, "only penalty reduces totalAssets");
+    }
+
+    /* ENTER GATES */
+
+    function testEnterGateNoGate(bool adapterIsMaker) public {
+        setUpEnterGateRealVault(true);
+        Offer memory offer = makeEnterGateBuyOffer(address(0), adapterIsMaker);
+
+        takeEnterGateOffer(offer, adapterIsMaker);
+
+        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 1e18);
+        assertEq(realVault.allocation(adapter.adapterId()), 1e18);
+    }
+
+    function testEnterGateRegisteredGate(bool adapterIsMaker) public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        Offer memory offer = makeEnterGateBuyOffer(wrapper, adapterIsMaker);
+        assertTrue(gate.creditIncreaseAllowed(address(adapter)));
+
+        takeEnterGateOffer(offer, adapterIsMaker);
+
+        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 1e18);
+        assertEq(realVault.allocation(adapter.adapterId()), 1e18);
+        assertEq(loanToken.balanceOf(address(realVault)), 9e18);
+    }
+
+    function testEnterGateRequiresEnabledAdmissionAndRegisteredFactory(bool enabled, bool adapterIsMaker) public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        IKRCompatibleEnterGate wrapper =
+            IKRCompatibleEnterGate(gateFactory.createIKRCompatibleEnterGate(address(gate), enabled, bytes32(0)));
+        if (!enabled) wrapper.addAdmitterFactory(address(factory));
+        gate.setIsWhitelisted(true, address(adapter), true);
+        gate.setIsWhitelisted(false, taker, true);
+        gate.setIsWhitelisted(false, makeAddr("externalSeller"), true);
+        Offer memory offer = makeEnterGateBuyOffer(address(wrapper), adapterIsMaker);
+
+        assertTrue(gateFactory.isCreated(address(wrapper)));
+        assertEq(wrapper.admitterFactory(address(factory)), !enabled);
+        vm.expectRevert(IMidnightAdapterBase.IncorrectEnterGate.selector);
+        takeEnterGateOffer(offer, adapterIsMaker);
+    }
+
+    /// forge-config: default.isolate = true
+    function testEnterGateMultipleVaults(bool adapterIsMaker) public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        Offer memory first = makeEnterGateBuyOffer(wrapper, adapterIsMaker);
+        takeEnterGateOffer(first, adapterIsMaker);
+        IMidnightAdapter firstAdapter = adapter;
+        IVaultV2 firstVault = realVault;
+        realVault.transfer(recipient, 1);
+
+        setUpRealVault();
+        adapter = IMidnightAdapter(
+            factory.createMidnightAdapter(address(realVault), allDurations, address(gateFactory), bytes32(uint256(1)))
+        );
+        disableDurationCaps(adapter);
+        setUpMaxTtm(type(uint32).max);
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.addAdapter, (address(adapter))));
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.setIsAllocator, (address(adapter), true)));
+        addSubRatifier(adapter, address(priceRatifier));
+        bytes memory idData = abi.encode("this", address(adapter));
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.increaseAbsoluteCap, (idData, type(uint128).max)));
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.increaseRelativeCap, (idData, 1e18)));
+        storedOffer.maker = address(adapter);
+        storedOffer.ratifier = address(adapter);
+        storedOffer.callback = address(adapter);
+        Offer memory second = makeEnterGateBuyOffer(wrapper, !adapterIsMaker);
+        second.group = bytes32("second vault");
+        assertFalse(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(address(this)));
+
+        vm.expectRevert(IMidnight.BuyerGatedFromIncreasingCredit.selector);
+        takeEnterGateOffer(second, !adapterIsMaker);
+
+        gate.setIsWhitelisted(true, address(adapter), true);
+        takeEnterGateOffer(second, !adapterIsMaker);
+
+        assertEq(_marketId(first.market), _marketId(second.market));
+        assertEq(midnight.credit(_marketId(first.market), address(firstAdapter)), 1e18);
+        assertEq(midnight.credit(_marketId(first.market), address(adapter)), 1e18);
+        address buyer = makeForceDeallocateBuyer(firstAdapter);
+        authorizeForceDeallocateBuyer(buyer, adapter);
+        firstVault.transfer(buyer, 1);
+        this.forceDeallocateFromVault(firstVault, firstAdapter, first.market, buyer, 0.5e18);
+        assertFalse(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(buyer));
+        realVault.transfer(buyer, 1);
+        this.forceDeallocateFromVault(realVault, adapter, second.market, buyer, 0.5e18);
+        assertFalse(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(buyer));
+        assertEq(midnight.credit(_marketId(first.market), buyer), 1e18);
+        assertEq(midnight.credit(_marketId(first.market), address(firstAdapter)), 0.5e18);
+        assertEq(midnight.credit(_marketId(first.market), address(adapter)), 0.5e18);
+    }
+
+    function testEnterGateMultipleMarkets(bool adapterIsMaker, bool sharedSubGate) public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        IWhitelistEnterSubGate otherGate = gate;
+        if (!sharedSubGate) {
+            otherGate = IWhitelistEnterSubGate(
+                deployCode(
+                    "WhitelistEnterSubGate.sol:WhitelistEnterSubGate:default",
+                    abi.encode(address(this), address(this), false, false)
+                )
+            );
+            otherGate.setIsWhitelister(true, address(this), true);
+            otherGate.setIsWhitelister(false, address(this), true);
+        }
+        address firstWrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        address secondWrapper = createIKRCompatibleEnterGate(gateFactory, otherGate);
+        Offer memory first = makeEnterGateBuyOffer(firstWrapper, adapterIsMaker);
+        takeEnterGateOffer(first, adapterIsMaker);
+        Offer memory second = makeEnterGateBuyOffer(secondWrapper, !adapterIsMaker);
+        second.group = bytes32("second gate");
+        takeEnterGateOffer(second, !adapterIsMaker);
+
+        assertEq(adapter.marketData(_marketId(first.market)).netCredit, 1e18);
+        assertEq(adapter.marketData(_marketId(second.market)).netCredit, 1e18);
+        assertEq(adapter.marketIdsLength(), 2);
+        assertEq(realVault.allocation(adapter.adapterId()), 2e18);
+        assertEq(realVault.allocation(keccak256(familyIdData(first.market))), 1e18);
+        assertEq(realVault.allocation(keccak256(familyIdData(second.market))), 1e18);
+        assertEq(loanToken.balanceOf(address(realVault)), 8e18);
+    }
+
+    /// forge-config: default.isolate = false
+    function testEnterGateOneGateTwoMarkets() public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        Offer memory first = makeEnterGateBuyOffer(wrapper, true);
+        take(first);
+        Offer memory second = makeBuyOffer(30 days, 1e18, MAX_TICK);
+        second.market.enterGate = wrapper;
+        midnight.supplyCollateral(second.market, 0, 0.5e18, taker);
+        midnight.supplyCollateral(second.market, 1, 0.5e18, taker);
+        take(second);
+        assertEq(adapter.marketIdsLength(), 2);
+        assertEq(realVault.allocation(adapter.adapterId()), 2e18);
+        assertEq(realVault.allocation(keccak256(familyIdData(first.market))), 2e18);
+    }
+
+    function testEnterGateUnregisteredGate(bool adapterIsMaker, bool wrap) public {
+        (, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address marketGate = wrap ? address(new IKRCompatibleEnterGate(address(gate), true)) : address(gate);
+        Offer memory offer = makeEnterGateBuyOffer(marketGate, adapterIsMaker);
+        gate.setIsWhitelisted(true, address(adapter), true);
+        gate.setIsWhitelisted(false, taker, true);
+        gate.setIsWhitelisted(false, makeAddr("externalSeller"), true);
+
+        if (wrap) vm.expectRevert(IMidnightAdapterBase.IncorrectEnterGate.selector);
+        else vm.expectRevert(bytes(""));
+        takeEnterGateOffer(offer, adapterIsMaker);
+
+        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 0);
+        assertEq(loanToken.balanceOf(address(realVault)), 10e18);
+    }
+
+    function testEnterGateDifferentFactory(bool adapterIsMaker) public {
+        (, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        IKRCompatibleEnterGateFactory otherFactory = new IKRCompatibleEnterGateFactory();
+        address wrapper = createIKRCompatibleEnterGate(otherFactory, gate);
+        Offer memory offer = makeEnterGateBuyOffer(wrapper, adapterIsMaker);
+
+        vm.expectRevert(IMidnightAdapterBase.IncorrectEnterGate.selector);
+        takeEnterGateOffer(offer, adapterIsMaker);
+    }
+
+    function testEnterGateDifferentAdapterFactory(bool adapterIsMaker) public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        MidnightAdapterFactory otherFactory = new MidnightAdapterFactory(address(midnight));
+        address otherEnterGateFactory = address(new IKRCompatibleEnterGateFactory());
+        adapter = IMidnightAdapter(
+            otherFactory.createMidnightAdapter(address(realVault), allDurations, otherEnterGateFactory, bytes32(0))
+        );
+        setUpMaxTtm(type(uint32).max);
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.addAdapter, (address(adapter))));
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.setIsAllocator, (address(adapter), true)));
+        addSubRatifier(adapter, address(priceRatifier));
+        bytes memory idData = abi.encode("this", address(adapter));
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.increaseAbsoluteCap, (idData, type(uint128).max)));
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.increaseRelativeCap, (idData, 1e18)));
+        storedOffer.maker = address(adapter);
+        storedOffer.ratifier = address(adapter);
+        storedOffer.callback = address(adapter);
+        Offer memory offer = makeEnterGateBuyOffer(wrapper, adapterIsMaker);
+        gate.setIsWhitelisted(true, address(adapter), true);
+        assertTrue(gateFactory.isCreated(wrapper));
+        assertFalse(IKRCompatibleEnterGateFactory(adapter.enterGateFactory()).isCreated(wrapper));
+        vm.prank(address(midnight));
+        assertTrue(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(address(adapter)));
+
+        vm.expectRevert(IMidnightAdapterBase.IncorrectEnterGate.selector);
+        takeEnterGateOffer(offer, adapterIsMaker);
+    }
+
+    /// forge-config: default.isolate = false
+    function testEnterGateUnadmitsWithoutRequeryingGateFactory() public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        Offer memory boughtOffer = makeEnterGateBuyOffer(wrapper, true);
+        take(boughtOffer);
+        address buyer = makeForceDeallocateBuyer(adapter);
+        realVault.transfer(buyer, 1);
+        // The gate factory answers true once, then false. The adapter unadmits the gate anyway.
+        bytes[] memory answers = new bytes[](2);
+        answers[0] = abi.encode(true);
+        answers[1] = abi.encode(false);
+        vm.mockCalls(address(gateFactory), abi.encodeCall(gateFactory.isCreated, (wrapper)), answers);
+
+        vm.expectCall(address(gateFactory), abi.encodeCall(gateFactory.isCreated, (wrapper)), 1);
+        vm.expectCall(wrapper, abi.encodeCall(IKRCompatibleEnterGate.admit, (buyer, address(factory))), 1);
+        vm.expectCall(wrapper, abi.encodeCall(IKRCompatibleEnterGate.unadmit, ()), 1);
+        realVault.forceDeallocate(address(adapter), abi.encode(boughtOffer.market, buyer), 0.5e18, address(this));
+
+        assertFalse(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(buyer));
+        assertFalse(adapter.admitting());
+        assertEq(midnight.credit(_marketId(boughtOffer.market), buyer), 0.5e18);
+    }
+
+    /// forge-config: default.isolate = false
+    function testEnterGateSameVaultOtherAdapterCannotExitWithoutCredit(bool adapterIsMaker) public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address otherAdapter =
+            factory.createMidnightAdapter(address(realVault), allDurations, address(gateFactory), bytes32(uint256(1)));
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        Offer memory offer = makeEnterGateBuyOffer(wrapper, adapterIsMaker);
+
+        takeEnterGateOffer(offer, adapterIsMaker);
+
+        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 1e18);
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.addAdapter, (otherAdapter)));
+        address buyer = makeForceDeallocateBuyer(IMidnightAdapter(otherAdapter));
+        realVault.transfer(buyer, 1);
+        vm.expectRevert(IMidnight.MakerCreditOrDebtIncreased.selector);
+        realVault.forceDeallocate(otherAdapter, abi.encode(offer.market, buyer), 0.5e18, address(this));
+        assertFalse(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(buyer));
+        assertEq(midnight.credit(_marketId(offer.market), otherAdapter), 0);
+    }
+
+    function testEnterGateCreditInOtherMarketCannotExit() public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        Offer memory boughtOffer = makeEnterGateBuyOffer(wrapper, true);
+        take(boughtOffer);
+
+        Market memory otherMarket = makeBuyOffer(30 days, 1e18, MAX_TICK).market;
+        otherMarket.enterGate = wrapper;
+        address buyer = makeForceDeallocateBuyer(adapter);
+        realVault.transfer(buyer, 1);
+        assertEq(midnight.credit(_marketId(boughtOffer.market), address(adapter)), 1e18);
+        assertEq(midnight.credit(_marketId(otherMarket), address(adapter)), 0);
+
+        midnight.touchMarket(otherMarket);
+        vm.expectRevert(IMidnight.MakerCreditOrDebtIncreased.selector);
+        realVault.forceDeallocate(address(adapter), abi.encode(otherMarket, buyer), 0.5e18, address(this));
+        assertFalse(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(buyer));
+    }
+
+    /// forge-config: default.isolate = false
+    function testEnterGateZeroForceDeallocateInMarketWithoutCredit() public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        Offer memory boughtOffer = makeEnterGateBuyOffer(wrapper, true);
+        take(boughtOffer);
+
+        Market memory otherMarket = makeBuyOffer(30 days, 1e18, MAX_TICK).market;
+        otherMarket.enterGate = wrapper;
+        address buyer = makeForceDeallocateBuyer(adapter);
+        realVault.transfer(buyer, 1);
+
+        midnight.touchMarket(otherMarket);
+        realVault.forceDeallocate(address(adapter), abi.encode(otherMarket, buyer), 0, address(this));
+
+        assertFalse(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(buyer));
+        assertEq(midnight.credit(_marketId(otherMarket), buyer), 0);
+        assertEq(midnight.credit(_marketId(otherMarket), address(adapter)), 0);
+        assertEq(midnight.debt(_marketId(otherMarket), address(adapter)), 0);
+        assertEq(adapter.marketIdsLength(), 1);
+        assertEq(realVault.allocation(adapter.adapterId()), 1e18);
+    }
+
+    /// forge-config: default.isolate = false
+    function testEnterGateZeroForceDeallocateNonFactoryGate() public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        take(makeEnterGateBuyOffer(wrapper, true));
+
+        Market memory otherMarket = makeBuyOffer(30 days, 1e18, MAX_TICK).market;
+        otherMarket.enterGate = wrapper;
+        address buyer = makeForceDeallocateBuyer(adapter);
+        realVault.transfer(buyer, 1);
+        midnight.touchMarket(otherMarket);
+
+        vm.mockCall(address(gateFactory), abi.encodeCall(gateFactory.isCreated, (wrapper)), abi.encode(false));
+        vm.expectCall(wrapper, abi.encodeCall(IKRCompatibleEnterGate.unadmit, ()), 0);
+        realVault.forceDeallocate(address(adapter), abi.encode(otherMarket, buyer), 0, address(this));
+    }
+
+    /// forge-config: default.isolate = false
+    function testEnterGateAttackerGateCannotExit() public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        Offer memory boughtOffer = makeEnterGateBuyOffer(wrapper, true);
+        take(boughtOffer);
+
+        address attacker = makeAddr("attacker");
+        address attackerSubGate = deployCode(
+            "WhitelistEnterSubGate.sol:WhitelistEnterSubGate:default", abi.encode(attacker, attacker, false, true)
+        );
+        address attackerGate = gateFactory.createIKRCompatibleEnterGate(attackerSubGate, true, bytes32(0));
+        vm.prank(attacker);
+        IKRCompatibleEnterGate(attackerGate).addAdmitterFactory(address(factory));
+        Market memory attackerMarket = makeBuyOffer(7 days, 1e18, MAX_TICK).market;
+        attackerMarket.enterGate = attackerGate;
+        increaseFamilyCap(realVault, attackerMarket);
+        address buyer = makeForceDeallocateBuyer(adapter);
+        realVault.transfer(buyer, 1);
+        bytes memory data = abi.encode(attackerMarket, buyer);
+        midnight.touchMarket(attackerMarket);
+        assertTrue(IKRCompatibleEnterGate(attackerGate).canIncreaseDebt(address(adapter)));
+
+        vm.expectRevert(IMidnight.MakerCreditOrDebtIncreased.selector);
+        realVault.forceDeallocate(address(adapter), data, 0.5e18, address(this));
+
+        vm.expectRevert(ErrorsLib.ZeroAllocation.selector);
+        realVault.forceDeallocate(address(adapter), data, 0, address(this));
+
+        assertEq(midnight.debt(_marketId(attackerMarket), address(adapter)), 0);
+        assertEq(midnight.credit(_marketId(attackerMarket), buyer), 0);
+        assertEq(adapter.marketData(_marketId(boughtOffer.market)).netCredit, 1e18);
+    }
+
+    /// forge-config: default.isolate = false
+    function testEnterGateRealVaultWithHookedAssetCannotBuyBeforeAdmission() public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        Offer memory boughtOffer = makeEnterGateBuyOffer(wrapper, true);
+        take(boughtOffer);
+
+        // The attacker's vault is a real VaultV2 whose asset is a token with a transferFrom hook. Its adapter comes from the registered factory.
+        HookedToken hookedToken = new HookedToken(address(midnight), address(loanToken));
+        IVaultV2Factory vaultFactory = IVaultV2Factory(deployCode("out/VaultV2Factory.sol/VaultV2Factory.json"));
+        IVaultV2 hookedVault = IVaultV2(vaultFactory.createVaultV2(owner, address(hookedToken), bytes32(0)));
+        assertTrue(vaultFactory.isVaultV2(address(hookedVault)));
+        vm.prank(owner);
+        hookedVault.setCurator(curator);
+        IMidnightAdapter hookedAdapter = IMidnightAdapter(
+            factory.createMidnightAdapter(address(hookedVault), allDurations, address(gateFactory), bytes32(0))
+        );
+        vm.prank(curator);
+        hookedAdapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseMaxTtm, (type(uint32).max)));
+        hookedAdapter.increaseMaxTtm(type(uint32).max);
+        submitAndCall(hookedVault, abi.encodeCall(IVaultV2.addAdapter, (address(hookedAdapter))));
+        submitAndCall(hookedVault, abi.encodeCall(IVaultV2.setIsAllocator, (address(hookedAdapter), true)));
+        submitAndCall(hookedVault, abi.encodeCall(IVaultV2.setIsAllocator, (signerAllocator, true)));
+        Market memory gatedMarket = makeBuyOffer(12 hours, 1e18, MAX_TICK).market;
+        gatedMarket.loanToken = address(hookedToken);
+        gatedMarket.enterGate = wrapper;
+        bytes[] memory idDatas = new bytes[](4);
+        idDatas[0] = abi.encode("this", address(hookedAdapter));
+        idDatas[1] = abi.encode("collateralToken", storedCollaterals[0].token);
+        idDatas[2] = abi.encode("collateralToken", storedCollaterals[1].token);
+        idDatas[3] = familyIdData(gatedMarket);
+        for (uint256 i = 0; i < idDatas.length; i++) {
+            submitAndCall(hookedVault, abi.encodeCall(IVaultV2.increaseAbsoluteCap, (idDatas[i], type(uint128).max)));
+            submitAndCall(hookedVault, abi.encodeCall(IVaultV2.increaseRelativeCap, (idDatas[i], 1e18)));
+        }
+        deal(address(hookedToken), address(this), 10e18);
+        SafeERC20Lib.safeApprove(address(hookedToken), address(hookedVault), type(uint256).max);
+        hookedVault.deposit(9e18, address(this));
+
+        // The attack needs the adapter to manage to get whitelisted: only then can it hold credit in the gated market, and only force deallocations of held markets reach the funding transfer.
+        gate.setIsWhitelisted(true, address(hookedAdapter), true);
+        Offer memory gatedSellOffer = makeExternalOffer(gatedMarket, false, 1e18, MAX_TICK);
+        vm.prank(signerAllocator);
+        hookedAdapter.take(gatedSellOffer, "", gatedSellOffer.maxUnits, abi.encode(address(0), hex""));
+        uint256 heldCredit = midnight.credit(_marketId(gatedMarket), address(hookedAdapter));
+        assertGt(heldCredit, 0);
+        address buyer = makeForceDeallocateBuyer(hookedAdapter);
+        hookedVault.deposit(1e18, buyer);
+
+        // Inside the hooked token's transferFrom, the attacker buys credit in the real market for buyer.
+        Offer memory sellOffer = makeExternalOffer(boughtOffer.market, false, 0.5e18, MAX_TICK);
+        gate.setIsWhitelisted(false, sellOffer.maker, true);
+        deal(address(loanToken), address(hookedToken), 1e18);
+        vm.prank(buyer);
+        midnight.setIsAuthorized(address(hookedToken), true, buyer);
+        hookedToken.setAttack(abi.encode(sellOffer, uint256(sellOffer.maxUnits), buyer));
+        assertFalse(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(buyer));
+
+        // The funding transfer runs before admission. The vault's own checks pass.
+        vm.expectCall(wrapper, abi.encodeCall(IKRCompatibleEnterGate.admit, (buyer, address(factory))), 1);
+        hookedVault.forceDeallocate(address(hookedAdapter), abi.encode(gatedMarket, buyer), 0, address(this));
+
+        assertTrue(hookedToken.attackAttempted());
+        assertEq(hookedToken.attackRevert(), IMidnight.BuyerGatedFromIncreasingCredit.selector);
+        assertEq(midnight.credit(_marketId(boughtOffer.market), buyer), 0);
+        assertEq(midnight.credit(_marketId(gatedMarket), address(hookedAdapter)), heldCredit);
+    }
+
+    function testEnterGateFactoryDisabled(bool adapterIsMaker) public {
+        setUpEnterGateRealVault(false);
+        EnterGateMock gate = new EnterGateMock();
+        gate.setCanIncreaseDebt(taker, true);
+        gate.setCanIncreaseDebt(makeAddr("externalSeller"), true);
+        gate.setCanIncreaseCredit(address(adapter), true);
+        Offer memory offer = makeEnterGateBuyOffer(address(gate), adapterIsMaker);
+        assertEq(adapter.enterGateFactory(), address(0));
+
+        takeEnterGateOffer(offer, adapterIsMaker);
+
+        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 1e18);
+    }
+
+    /// forge-config: default.isolate = false
+    function testEnterGateDepositorDebtStillRestricted(bool adapterIsMaker) public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        Offer memory offer = makeEnterGateBuyOffer(wrapper, adapterIsMaker);
+        takeEnterGateOffer(offer, adapterIsMaker);
+        offer.group = bytes32("debt still restricted");
+        address borrower = adapterIsMaker ? taker : offer.maker;
+        realVault.transfer(borrower, 1);
+        vm.prank(address(adapter));
+        IKRCompatibleEnterGate(wrapper).admit(borrower, address(factory));
+        gate.setIsWhitelisted(false, borrower, false);
+        vm.prank(address(midnight));
+        assertTrue(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(borrower));
+
+        vm.expectRevert(IMidnight.SellerGatedFromIncreasingDebt.selector);
+        takeEnterGateOffer(offer, adapterIsMaker);
+    }
+
+    /// forge-config: default.isolate = false
+    function testEnterGateForceDeallocateAdmitsShareholders(bool hasShares) public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        Offer memory boughtOffer = makeEnterGateBuyOffer(wrapper, true);
+        take(boughtOffer);
+        gate.setIsWhitelisted(true, address(adapter), false);
+        address buyer = makeForceDeallocateBuyer(adapter);
+        if (hasShares) realVault.transfer(buyer, 1);
+        assertFalse(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(buyer));
+
+        if (!hasShares) vm.expectRevert(IMidnightAdapterBase.TakerHasNoShares.selector);
+        realVault.forceDeallocate(address(adapter), abi.encode(boughtOffer.market, buyer), 0.5e18, address(this));
+
+        assertFalse(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(address(this)));
+        assertFalse(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(buyer));
+        assertEq(midnight.credit(_marketId(boughtOffer.market), buyer), hasShares ? 0.5e18 : 0);
+    }
+
+    function testEnterGateForceDeallocateWithoutAdmission() public {
+        setUpEnterGateRealVault(false);
+        EnterGateMock gate = new EnterGateMock();
+        gate.setCanIncreaseCredit(address(adapter), true);
+        gate.setCanIncreaseDebt(taker, true);
+        Offer memory boughtOffer = makeEnterGateBuyOffer(address(gate), true);
+        take(boughtOffer);
+        address buyer = makeForceDeallocateBuyer(adapter);
+        realVault.transfer(buyer, 1);
+        gate.setCanIncreaseCredit(buyer, true);
+
+        realVault.forceDeallocate(address(adapter), abi.encode(boughtOffer.market, buyer), 0.5e18, address(this));
+
+        assertEq(midnight.credit(_marketId(boughtOffer.market), buyer), 0.5e18);
+        assertEq(adapter.marketData(_marketId(boughtOffer.market)).netCredit, 0.5e18);
+    }
+
+    /// forge-config: default.isolate = false
+    function testEnterGateShareholderExitBypassesRevertingSubGate() public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        Offer memory boughtOffer = makeEnterGateBuyOffer(wrapper, true);
+        take(boughtOffer);
+        address buyer = makeForceDeallocateBuyer(adapter);
+        realVault.transfer(buyer, 1);
+        vm.mockCallRevert(
+            address(gate), abi.encodeCall(IEnterSubGate.creditIncreaseAllowed, (buyer)), "subgate reverted"
+        );
+
+        realVault.forceDeallocate(address(adapter), abi.encode(boughtOffer.market, buyer), 0.5e18, address(this));
+        assertEq(midnight.credit(_marketId(boughtOffer.market), buyer), 0.5e18);
+        vm.expectRevert(bytes("subgate reverted"));
+        IKRCompatibleEnterGate(wrapper).canIncreaseCredit(buyer);
+    }
+
+    /// forge-config: default.isolate = true
+    function testEnterGateForceDeallocateRequiresRecipientShares() public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        Offer memory boughtOffer = makeEnterGateBuyOffer(wrapper, true);
+        take(boughtOffer);
+        address buyer = makeForceDeallocateBuyer(adapter);
+        setUpReceiveSharesGate(buyer);
+        bytes memory data = abi.encode(boughtOffer.market, buyer);
+        assertTrue(realVault.canReceiveShares(buyer));
+        assertEq(realVault.balanceOf(buyer), 0);
+        assertGt(realVault.balanceOf(address(this)), 0);
+        ERC20Mock otherVault = new ERC20Mock(18);
+        deal(address(otherVault), buyer, 1);
+        gate.setIsWhitelisted(true, buyer, true);
+
+        // Even a buyer approved by the subgate needs shares of the parent vault.
+        vm.expectRevert(IMidnightAdapterBase.TakerHasNoShares.selector);
+        realVault.forceDeallocate(address(adapter), data, 1e18, address(this));
+        assertEq(adapter.marketData(_marketId(boughtOffer.market)).netCredit, 1e18);
+
+        realVault.transfer(buyer, 1);
+        realVault.forceDeallocate(address(adapter), data, 1e18, address(this));
+
+        assertEq(midnight.credit(_marketId(boughtOffer.market), buyer), 1e18);
+        assertEq(adapter.marketData(_marketId(boughtOffer.market)).netCredit, 0);
+    }
+
+    /// forge-config: default.isolate = true
+    function testEnterGateFullExitAfterVaultGateRevocation(bool fullyInvested) public {
+        (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate) = setUpEnterGateRealVault(true);
+        address wrapper = createIKRCompatibleEnterGate(gateFactory, gate);
+        Offer memory offer = makeEnterGateBuyOffer(wrapper, true);
+        uint256 investedAssets = fullyInvested ? 10e18 : 1e18;
+        offer.maxUnits = uint128(investedAssets);
+        if (fullyInvested) {
+            midnight.supplyCollateral(offer.market, 0, 4.5e18, taker);
+            midnight.supplyCollateral(offer.market, 1, 4.5e18, taker);
+        }
+        take(offer);
+        assertEq(loanToken.balanceOf(address(realVault)), 10e18 - investedAssets);
+        IWhitelistReceiveSharesGate receiveSharesGate = setUpReceiveSharesGate(address(this));
+        receiveSharesGate.setIsWhitelisted(address(this), false);
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.setIsAllocator, (address(adapter), false)));
+        assertFalse(realVault.canReceiveShares(address(this)));
+        assertFalse(gate.creditIncreaseAllowed(address(this)));
+        assertFalse(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(address(this)));
+        assertEq(loanToken.balanceOf(address(this)), 0);
+
+        uint256 penalty = realVault.forceDeallocatePenalty(address(adapter));
+        uint256 forceAssets = fullyInvested ? uint256(10e18).mulDivDown(1e18, 1e18 + penalty) : investedAssets;
+        address[] memory tokens = new address[](1);
+        tokens[0] = address(loanToken);
+        uint256[] memory assets = new uint256[](1);
+        assets[0] = forceAssets;
+        deal(address(loanToken), address(midnight), forceAssets);
+
+        midnight.setIsAuthorized(address(adapter), true, address(this));
+        midnight.flashLoan(tokens, assets, address(this), abi.encode(offer.market));
+
+        assertEq(realVault.balanceOf(address(this)), 0, "all remaining shares redeemed");
+        assertEq(midnight.credit(_marketId(offer.market), address(this)), forceAssets, "credit received in kind");
+        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, investedAssets - forceAssets);
+        assertEq(realVault.allocation(adapter.adapterId()), investedAssets - forceAssets);
+        assertEq(loanToken.balanceOf(address(midnight)), forceAssets, "flash loan repaid");
+        assertEq(
+            loanToken.balanceOf(address(this)),
+            10e18 - forceAssets - forceAssets.mulDivUp(penalty, 1e18),
+            "remaining assets after purchase and penalty"
+        );
+        assertFalse(IKRCompatibleEnterGate(wrapper).canIncreaseCredit(address(this)));
+    }
+
+    function forceDeallocateFromVault(
+        IVaultV2 vault,
+        IMidnightAdapter targetAdapter,
+        Market memory market,
+        address buyer,
+        uint256 assets
+    ) external {
+        vault.forceDeallocate(address(targetAdapter), abi.encode(market, buyer), assets, address(this));
+    }
+
+    /// @dev Returns a buyer that lets this contract force deallocate to it from targetAdapter.
+    function makeForceDeallocateBuyer(IMidnightAdapter targetAdapter) internal returns (address buyer) {
+        buyer = makeAddr("buyer");
+        authorizeForceDeallocateBuyer(buyer, targetAdapter);
+    }
+
+    function authorizeForceDeallocateBuyer(address buyer, IMidnightAdapter targetAdapter) internal {
+        vm.startPrank(buyer);
+        midnight.setIsAuthorized(address(targetAdapter), true, buyer);
+        midnight.setIsAuthorized(address(this), true, buyer);
+        vm.stopPrank();
+        deal(address(loanToken), address(this), 2e18);
+        SafeERC20Lib.safeApprove(address(loanToken), address(targetAdapter), type(uint256).max);
+    }
+
+    function onFlashLoan(address caller, address[] memory tokens, uint256[] memory assets, bytes memory data)
+        external
+        returns (bytes32)
+    {
+        assertEq(msg.sender, address(midnight));
+        assertEq(caller, address(this));
+        assertEq(tokens[0], address(loanToken));
+        Market memory market = abi.decode(data, (Market));
+        SafeERC20Lib.safeApprove(address(loanToken), address(midnight), type(uint256).max);
+        SafeERC20Lib.safeApprove(address(loanToken), address(adapter), assets[0]);
+        uint256 expectedPenaltyShares =
+            realVault.previewWithdraw(assets[0].mulDivUp(realVault.forceDeallocatePenalty(address(adapter)), 1e18));
+        uint256 penaltyShares =
+            realVault.forceDeallocate(address(adapter), abi.encode(market, address(this)), assets[0], address(this));
+        assertEq(penaltyShares, expectedPenaltyShares);
+        assertFalse(IKRCompatibleEnterGate(market.enterGate).canIncreaseCredit(address(this)));
+        realVault.redeem(realVault.balanceOf(address(this)), address(this), address(this));
+        assertFalse(IKRCompatibleEnterGate(market.enterGate).canIncreaseCredit(address(this)));
+        return CALLBACK_SUCCESS;
     }
 
     /* CALLBACKS */
@@ -2883,13 +4622,86 @@ contract MidnightAdapterTest is Test {
         assertEq(loanToken.balanceOf(address(fundingAdapter)), vaultBalance - 1e18, "funding adapter funded the buy");
     }
 
+    function testOnBuyFundsFromCallbackDataAdapterWithIdleAssets() public {
+        AdapterMock fundingAdapter = new AdapterMock(address(parentVault));
+        parentVault.allocate(address(fundingAdapter), hex"", 2e18);
+        assertGt(loanToken.balanceOf(address(parentVault)), 1e18, "vault has idle assets");
+
+        Offer memory offer = makeBuyOffer(30 days, 1e18, MAX_TICK);
+        offer.callbackData = abi.encode(address(fundingAdapter), bytes(""));
+        midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
+        midnight.supplyCollateral(offer.market, 1, offer.maxUnits, taker);
+        take(offer);
+
+        assertEq(fundingAdapter.recordedDeallocateAssets(), 1e18, "full paidAssets deallocated");
+        assertEq(loanToken.balanceOf(address(fundingAdapter)), 1e18, "funding adapter funded the buy");
+        assertGt(loanToken.balanceOf(address(parentVault)), 1e18, "vault idle assets remain");
+    }
+
+    function testTakeFundsFromCallbackDataAdapter() public {
+        AdapterMock fundingAdapter = new AdapterMock(address(parentVault));
+        uint256 vaultBalance = loanToken.balanceOf(address(parentVault));
+        parentVault.allocate(address(fundingAdapter), hex"", vaultBalance);
+        assertEq(loanToken.balanceOf(address(parentVault)), 0, "vault has no idle assets");
+
+        Market memory market = makeBuyOffer(30 days, 1e18, MAX_TICK).market;
+        Offer memory offer = makeExternalOffer(market, false, 1e18, MAX_TICK);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.Take(signerAllocator);
+        vm.prank(signerAllocator);
+        adapter.take(offer, "", offer.maxUnits, abi.encode(address(fundingAdapter), bytes("")));
+
+        assertEq(adapter.marketData(_marketId(market)).netCredit, offer.maxUnits, "bought without idle assets");
+        assertEq(loanToken.balanceOf(address(fundingAdapter)), vaultBalance - 1e18, "funding adapter funded the buy");
+    }
+
+    function testTakeWithoutFundingRouteReverts() public {
+        parentVault.allocate(address(extraAssetsAdapter), hex"", loanToken.balanceOf(address(parentVault)));
+
+        Market memory market = makeBuyOffer(30 days, 1e18, MAX_TICK).market;
+        Offer memory offer = makeExternalOffer(market, false, 1e18, MAX_TICK);
+        vm.prank(signerAllocator);
+        vm.expectRevert(
+            loanTokenType == 1 ? ErrorsLib.TransferReturnedFalse.selector : ErrorsLib.TransferReverted.selector
+        );
+        adapter.take(offer, "", offer.maxUnits, abi.encode(address(0), bytes("")));
+    }
+
+    function testOnBuyEmptyCallbackDataReverts() public {
+        Offer memory offer = makeBuyOffer(30 days, 1e18, MAX_TICK);
+        offer.callbackData = bytes("");
+        midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
+        midnight.supplyCollateral(offer.market, 1, offer.maxUnits, taker);
+
+        vm.expectRevert();
+        take(offer);
+    }
+
+    function testOnBuyUsesIdleWhenAddressZero() public {
+        AdapterMock fundingAdapter = new AdapterMock(address(parentVault));
+        parentVault.allocate(address(fundingAdapter), hex"", 2e18);
+        uint256 idleBalanceBefore = loanToken.balanceOf(address(parentVault));
+
+        Offer memory offer = makeBuyOffer(30 days, 1e18, MAX_TICK);
+        offer.callbackData = abi.encode(address(0), bytes(""));
+        midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
+        midnight.supplyCollateral(offer.market, 1, offer.maxUnits, taker);
+        take(offer);
+
+        assertEq(idleBalanceBefore - loanToken.balanceOf(address(parentVault)), 1e18, "idle funded paidAssets");
+        assertEq(fundingAdapter.recordedDeallocateAssets(), 0, "no adapter deallocation");
+    }
+
     function testOnBuyWithoutFundingRouteReverts() public {
         parentVault.allocate(address(extraAssetsAdapter), hex"", loanToken.balanceOf(address(parentVault)));
 
         Offer memory offer = makeBuyOffer(30 days, 1e18, MAX_TICK);
+        offer.callbackData = abi.encode(address(0), bytes(""));
         midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
         midnight.supplyCollateral(offer.market, 1, offer.maxUnits, taker);
-        vm.expectRevert();
+        vm.expectRevert(
+            loanTokenType == 1 ? ErrorsLib.TransferReturnedFalse.selector : ErrorsLib.TransferReverted.selector
+        );
         take(offer);
     }
 
@@ -2907,6 +4719,34 @@ contract MidnightAdapterTest is Test {
         adapter.onSell(bytes32(0), storedOffer.market, 0, 0, 0, seller, address(adapter), "");
     }
 
+    function testOnSellNonEmptyCallbackData(bytes memory callbackData) public {
+        vm.assume(callbackData.length > 0);
+        vm.prank(address(midnight));
+        vm.expectRevert(IMidnightAdapterBase.NonEmptyCallbackData.selector);
+        adapter.onSell(bytes32(0), storedOffer.market, 0, 0, 0, address(adapter), address(adapter), callbackData);
+    }
+
+    function testSellOfferNonEmptyCallbackDataReverts(bytes memory callbackData) public {
+        vm.assume(callbackData.length > 0);
+        Offer memory offer = buy(30 days, 1e18, discountTick);
+        Offer memory sellOffer = makeSellOffer(offer.market, offer.maxUnits, MAX_TICK);
+        sellOffer.callbackData = callbackData;
+        deal(address(loanToken), taker, offer.maxUnits);
+
+        vm.expectRevert(IMidnightAdapterBase.NonEmptyCallbackData.selector);
+        this.takeWithAccrual(sellOffer, "", taker, address(0));
+    }
+
+    function testTakeSellNonEmptyCallbackDataReverts(bytes memory callbackData) public {
+        vm.assume(callbackData.length > 0);
+        Offer memory offer = buy(30 days, 1e18, discountTick);
+        Offer memory buyOffer = makeExternalOffer(offer.market, true, offer.maxUnits, MAX_TICK);
+
+        vm.expectRevert(IMidnightAdapterBase.NonEmptyCallbackData.selector);
+        vm.prank(signerAllocator);
+        adapter.take(buyOffer, "", offer.maxUnits, callbackData);
+    }
+
     function testDeallocateNotParentVault(address caller) public {
         vm.assume(caller != address(parentVault));
         vm.prank(caller);
@@ -2914,12 +4754,17 @@ contract MidnightAdapterTest is Test {
         adapter.deallocate("", 0, bytes4(0), caller);
     }
 
-    /// @dev Only the adapter can allocate and deallocate through the vault, so it cannot be a liquidity adapter.
-    function testVaultAllocateAndDeallocateRevert() public {
+    function testAllocateNotParentVault(address caller) public {
+        vm.assume(caller != address(parentVault));
+        vm.prank(caller);
+        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        adapter.allocate("", 0, bytes4(0), caller);
+    }
+
+    /// @dev Only the adapter can allocate through the vault, so it cannot be a liquidity adapter.
+    function testVaultAllocateReverts() public {
         vm.expectRevert(IMidnightAdapterBase.SelfAllocationOnly.selector);
         parentVault.allocate(address(adapter), "", 0);
-        vm.expectRevert(IMidnightAdapterBase.SelfAllocationOnly.selector);
-        parentVault.deallocate(address(adapter), "", 0);
     }
 
     /* SET CONSUMED */
@@ -2956,7 +4801,7 @@ contract MidnightAdapterTest is Test {
         offer.market.loanToken = address(rewardToken);
         vm.prank(signerAllocator);
         vm.expectRevert(IMidnightAdapterBase.LoanAssetMismatch.selector);
-        adapter.take(offer, "", 0);
+        adapter.take(offer, "", 0, "");
     }
 
     /// @dev Selling more than its credit would put the adapter in debt, which it has no collateral for.
@@ -2966,134 +4811,147 @@ contract MidnightAdapterTest is Test {
 
         vm.expectRevert(IMidnight.SellerIsLiquidatable.selector);
         vm.prank(signerAllocator);
-        adapter.take(buyOffer, "", 2e18);
+        adapter.take(buyOffer, "", 2e18, "");
     }
 
     /* FORCE DEALLOCATE */
 
+    /// @dev The forced sell offer is reduce-only: the adapter never borrows.
     function testForceDeallocateMoreThanPositionReverts() public {
         Offer memory boughtOffer = buy(7 days, 1e18);
-        (Offer memory offer, bytes32 root_) = makeForceDeallocateOffer(boughtOffer.market, 2e18);
+        deal(address(loanToken), address(this), 2e18);
 
-        vm.expectRevert(IMidnight.SellerIsLiquidatable.selector);
-        parentVault.forceDeallocate(
-            address(adapter), abi.encode(offer, abi.encode(root_, 0, proof([offer]))), 2e18, address(this)
-        );
+        vm.expectRevert(IMidnight.MakerCreditOrDebtIncreased.selector);
+        forceDeallocate(boughtOffer.market, 2e18);
     }
 
     function testForceDeallocateOK() public {
         Offer memory boughtOffer = buy(7 days, 1e18);
         bytes32 marketId = _marketId(boughtOffer.market);
+        deal(address(loanToken), address(this), 0.5e18);
 
-        (Offer memory offer, bytes32 root_) = makeForceDeallocateOffer(boughtOffer.market, 0.5e18);
-        loanToken.approve(address(adapter), 0.5e18);
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.ForceDeallocate(marketId, 0.5e18, 0.5e18, 0);
-        parentVault.forceDeallocate(
-            address(adapter), abi.encode(offer, abi.encode(root_, 0, proof([offer]))), 0.5e18, address(this)
-        );
+        emit IMidnightAdapterBase.ForceDeallocate(marketId, 0.5e18, 0.5e18);
+        forceDeallocate(boughtOffer.market, 0.5e18);
 
-        uint128 marketNetCredit = adapter.marketData(marketId).netCredit;
-        assertEq(marketNetCredit, 0.5e18);
+        assertEq(adapter.marketData(marketId).netCredit, 0.5e18, "netCredit");
+        assertEq(midnight.credit(marketId, address(adapter)), 0.5e18, "adapter credit");
+        assertEq(midnight.credit(marketId, address(this)), 0.5e18, "caller credit");
+        assertEq(loanToken.balanceOf(address(this)), 0, "caller paid the credit value");
+        assertEq(midnight.consumed(address(adapter), bytes32(0)), 0, "consumed");
+        assertGe(loanToken.allowance(address(adapter), address(parentVault)), type(uint96).max / 2, "vault allowance");
+        assertGe(loanToken.allowance(address(adapter), address(midnight)), type(uint96).max / 2, "midnight allowance");
     }
 
-    function testForceDeallocateRevertsOnSellOffer() public {
+    function testForceDeallocateAfterUnsyncedLoss() public {
         Offer memory boughtOffer = buy(7 days, 1e18);
-        (Offer memory offer,) = makeForceDeallocateOffer(boughtOffer.market, 0.5e18);
-        offer.buy = false;
+        bytes32 marketId = _marketId(boughtOffer.market);
+        this.realizeDefault(boughtOffer.market, ORACLE_PRICE_SCALE / 4);
+        OracleMock(storedCollaterals[0].oracle).setPrice(ORACLE_PRICE_SCALE);
+        OracleMock(storedCollaterals[1].oracle).setPrice(ORACLE_PRICE_SCALE);
+        assertGt(midnight.lossFactor(marketId), 0, "loss realized");
+        deal(address(loanToken), address(this), 0.25e18);
 
-        vm.expectRevert(IMidnightAdapterBase.IncorrectOffer.selector);
-        parentVault.forceDeallocate(
-            address(adapter), abi.encode(offer, abi.encode(bytes32(0), 0, proof([offer]))), 0.5e18, address(this)
-        );
+        forceDeallocate(boughtOffer.market, 0.25e18);
+
+        (uint128 credit, uint128 pendingFee,) =
+            midnight.updatePositionView(boughtOffer.market, marketId, address(adapter));
+        uint256 netCredit = credit - pendingFee;
+        assertEq(adapter.marketData(marketId).netCredit, netCredit, "netCredit");
+        assertEq(parentVault.allocation(adapter.adapterId()), netCredit, "allocation dropped by sold credit + loss");
+        assertGt(midnight.lossFactor(marketId), 0, "fallback remains active");
     }
 
     function testForceDeallocateRevertsOnWrongLoanToken() public {
-        Offer memory boughtOffer = buy(7 days, 1e18);
-        (Offer memory offer,) = makeForceDeallocateOffer(boughtOffer.market, 0.5e18);
-        offer.market.loanToken = address(new ERC20Mock(18));
+        Market memory market = buy(7 days, 1e18).market;
+        market.loanToken = address(new ERC20Mock(18));
 
-        vm.expectRevert(IMidnightAdapterBase.IncorrectOffer.selector);
-        parentVault.forceDeallocate(
-            address(adapter), abi.encode(offer, abi.encode(bytes32(0), 0, proof([offer]))), 0.5e18, address(this)
-        );
+        vm.expectRevert(IMidnightAdapterBase.LoanAssetMismatch.selector);
+        forceDeallocate(market, 0.5e18);
     }
 
-    /// @dev Midnight takes its settlement fee out of the buyer's payment at any offer price, and rejects offers priced below the fee. The caller gets the seller's proceeds and pays the full amount to the vault.
-    function testForceDeallocateAnyPricePaysSettlementFee(uint256 tick, uint256 feeCbp) public {
-        tick = bound(tick, 0, MAX_TICK / DEFAULT_TICK_SPACING) * DEFAULT_TICK_SPACING;
-        feeCbp = bound(feeCbp, 1, MAX_SETTLEMENT_FEE_0_DAYS / CBP);
-        for (uint256 i = 0; i <= 6; i++) {
-            midnight.setDefaultSettlementFee(address(loanToken), i, feeCbp * CBP);
-        }
+    function testForceDeallocateTakerMustAuthorizeAdapter() public {
         Offer memory boughtOffer = buy(7 days, 1e18);
-        skip(1);
-        bytes32 marketId = _marketId(boughtOffer.market);
-        uint256 price = TickLib.tickToPrice(tick);
-        uint256 fee = midnight.settlementFee(marketId, boughtOffer.market.maturity - block.timestamp);
-        (Offer memory offer, bytes32 root_) = makeForceDeallocateOffer(boughtOffer.market, 0.5e18, tick);
-        bytes memory data = abi.encode(offer, abi.encode(root_, 0, proof([offer])));
         deal(address(loanToken), address(this), 0.5e18);
-        loanToken.approve(address(adapter), 0.5e18);
-        uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
-        uint256 claimableFeeBefore = midnight.claimableSettlementFee(address(loanToken));
+        midnight.setIsAuthorized(address(adapter), false, address(this));
 
-        if (price < fee) {
-            vm.expectRevert(stdError.arithmeticError);
-            parentVault.forceDeallocate(address(adapter), data, 0.5e18, address(this));
-            return;
-        }
-        parentVault.forceDeallocate(address(adapter), data, 0.5e18, address(this));
-
-        uint256 buyerAssets = uint256(0.5e18).mulDivDown(price, 1e18);
-        uint256 sellerAssets = uint256(0.5e18).mulDivDown(price - fee, 1e18);
-        assertEq(
-            midnight.claimableSettlementFee(address(loanToken)), claimableFeeBefore + buyerAssets - sellerAssets, "fee"
-        );
-        assertEq(loanToken.balanceOf(offer.maker), 0.5e18 - buyerAssets, "buyer paid the offer price");
-        assertEq(loanToken.balanceOf(address(this)), sellerAssets, "caller got the proceeds, paid the full amount");
-        assertEq(loanToken.balanceOf(address(parentVault)), vaultBalanceBefore + 0.5e18, "vault got the full amount");
-        assertEq(adapter.marketData(marketId).netCredit, 0.5e18, "netCredit");
+        vm.expectRevert(IMidnight.TakerUnauthorized.selector);
+        forceDeallocate(boughtOffer.market, 0.5e18);
     }
 
-    /// @dev The buyer pays the discounted price to the caller, who pays the full amount to the vault.
-    function testForceDeallocateDiscountedOffer(uint256 assets) public {
-        assets = bound(assets, 1, 1e18);
+    function testForceDeallocateTakerMustHaveShares(bool hasShares) public {
         Offer memory boughtOffer = buy(7 days, 1e18);
-        skip(1);
-        (Offer memory offer, bytes32 root_) = makeForceDeallocateOffer(boughtOffer.market, assets, discountTick);
-        uint256 received = assets.mulDivDown(TickLib.tickToPrice(discountTick), 1e18);
-        uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
-        deal(address(loanToken), address(this), assets - received);
-        loanToken.approve(address(adapter), assets);
+        deal(address(loanToken), address(this), 0.5e18);
+        parentVault.setBalanceOf(address(this), hasShares ? 1 : 0);
 
-        parentVault.forceDeallocate(
-            address(adapter), abi.encode(offer, abi.encode(root_, 0, proof([offer]))), assets, address(this)
-        );
+        if (!hasShares) vm.expectRevert(IMidnightAdapterBase.TakerHasNoShares.selector);
+        forceDeallocate(boughtOffer.market, 0.5e18);
 
-        assertEq(loanToken.balanceOf(address(parentVault)), vaultBalanceBefore + assets, "vault balance");
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 1e18 - assets, "netCredit");
-        assertEq(midnight.credit(_marketId(offer.market), offer.maker), assets, "buyer credit");
-        assertEq(loanToken.balanceOf(address(this)), 0, "caller paid the discount");
-        assertEq(loanToken.balanceOf(offer.maker), assets - received, "buyer paid the discounted price");
-        assertEq(loanToken.balanceOf(address(adapter)), 0, "adapter balance");
+        assertEq(midnight.credit(_marketId(boughtOffer.market), address(this)), hasShares ? 0.5e18 : 0, "taker credit");
     }
 
-    function testForceDeallocateWithoutRole() public {
+    /// @dev The caller can take for another account only with that account's Midnight authorization.
+    function testForceDeallocateCallerMustBeAuthorizedByTaker(bool authorized) public {
         Offer memory boughtOffer = buy(7 days, 1e18);
-        skip(1);
+        bytes32 marketId = _marketId(boughtOffer.market);
+        address buyer = makeAddr("buyer");
+        parentVault.setBalanceOf(buyer, 1);
+        deal(address(loanToken), address(this), 0.5e18);
+        vm.startPrank(buyer);
+        midnight.setIsAuthorized(address(adapter), true, buyer);
+        midnight.setIsAuthorized(address(this), authorized, buyer);
+        vm.stopPrank();
 
-        // Simulate the adapter having no role: any vault.deallocate call from the adapter reverts.
-        vm.mockCallRevert(address(parentVault), abi.encodeWithSelector(VaultV2Mock.deallocate.selector), "no role");
+        if (!authorized) vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
+        parentVault.forceDeallocate(address(adapter), abi.encode(boughtOffer.market, buyer), 0.5e18, address(this));
+
+        assertEq(midnight.credit(marketId, buyer), authorized ? 0.5e18 : 0, "taker credit");
+        assertEq(loanToken.balanceOf(address(this)), authorized ? 0 : 0.5e18, "caller paid");
+    }
+
+    /// @dev The forced sale is at price zero, which adds nothing to consumed: setConsumed cannot block it.
+    function testForceDeallocateIgnoresConsumed() public {
+        Offer memory boughtOffer = buy(7 days, 1e18);
+        bytes32 marketId = _marketId(boughtOffer.market);
+        deal(address(loanToken), address(this), 0.5e18);
+        vm.prank(signerAllocator);
+        adapter.setConsumed(bytes32(0), type(uint128).max);
 
         forceDeallocate(boughtOffer.market, 0.5e18);
 
-        uint128 marketNetCredit = adapter.marketData(_marketId(boughtOffer.market)).netCredit;
-        assertEq(marketNetCredit, 0.5e18, "netCredit");
+        assertEq(adapter.marketData(marketId).netCredit, 0.5e18, "netCredit");
+        assertEq(midnight.credit(marketId, address(this)), 0.5e18, "caller credit");
+        assertEq(midnight.consumed(address(adapter), bytes32(0)), type(uint128).max, "consumed unchanged");
     }
 
-    /// forge-config: default.isolate = true
-    /// @dev Runs on a real VaultV2, with a non-zero penalty, fees and maxRate, and with the adapter's allocator role revoked before the exit.
+    /// forge-config: default.isolate = false
+    /// @dev The forced sell offer is ratified only while the adapter takes it, also later in the same transaction.
+    function testForceDeallocateOfferNotTakeableDirectly(bool afterForceDeallocate) public {
+        Offer memory boughtOffer = buy(7 days, 1e18);
+        deal(address(loanToken), address(this), 0.5e18);
+        if (afterForceDeallocate) forceDeallocate(boughtOffer.market, 0.5e18);
+        Offer memory offer = Offer({
+            market: boughtOffer.market,
+            buy: false,
+            maker: address(adapter),
+            start: 0,
+            expiry: type(uint256).max,
+            tick: 0,
+            group: bytes32(0),
+            callback: address(0),
+            callbackData: hex"",
+            receiverIfMakerIsSeller: address(adapter),
+            ratifier: address(adapter),
+            reduceOnly: true,
+            maxUnits: 0,
+            maxAssets: type(uint128).max,
+            continuousFeeCap: type(uint256).max
+        });
+
+        vm.expectRevert(IMidnightAdapterBase.IncorrectCallbackAddress.selector);
+        midnight.take(offer, hex"", 0.1e18, address(this), address(0), address(0), hex"");
+    }
+
     function testForceDeallocateRealVaultWithPenalty() public {
         setUpRealVault();
         Offer memory offer = buyOnRealVault(7 days, 1e18);
@@ -3103,6 +4961,7 @@ contract MidnightAdapterTest is Test {
 
         uint256 sharesBefore = realVault.balanceOf(address(this));
         uint256 expectedPenaltyShares = realVault.previewWithdraw(0.01e18);
+        deal(address(loanToken), address(this), 0.5e18);
         uint256 penaltyShares = forceDeallocateOnRealVault(offer.market, 0.5e18);
 
         assertEq(penaltyShares, expectedPenaltyShares, "penalty shares");
@@ -3118,6 +4977,7 @@ contract MidnightAdapterTest is Test {
         setUpRealVault();
         Offer memory offer = buyOnRealVault(7 days, 1e18);
         skip(7 days + (afterMaturity ? 1 : 0));
+        deal(address(loanToken), address(this), 1e18);
 
         forceDeallocateOnRealVault(offer.market, 1e18);
 
@@ -3142,6 +5002,7 @@ contract MidnightAdapterTest is Test {
         submitAndCall(realVault, abi.encodeCall(IVaultV2.setSendSharesGate, (gate)));
 
         skip(1);
+        deal(address(loanToken), address(this), 0.5e18);
 
         forceDeallocateOnRealVault(offer.market, 0.5e18);
         assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 0.5e18, "netCredit");
@@ -3158,11 +5019,11 @@ contract MidnightAdapterTest is Test {
 
         Offer memory sellOffer = makeExternalOffer(market, false, 1e18, MAX_TICK);
         vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
-        adapter.take(sellOffer, "", uint256(sellOffer.maxUnits));
+        adapter.take(sellOffer, "", uint256(sellOffer.maxUnits), abi.encode(address(0), bytes("")));
 
         // Buy 1e18 credit by taking the external sell offer, funded by the vault.
         vm.prank(signerAllocator);
-        adapter.take(sellOffer, "", uint256(sellOffer.maxUnits));
+        adapter.take(sellOffer, "", uint256(sellOffer.maxUnits), abi.encode(address(0), bytes("")));
 
         assertEq(realVault.allocation(adapter.adapterId()), 1e18, "allocation after buy");
         assertEq(loanToken.balanceOf(address(realVault)), 9e18, "vault funded the buy");
@@ -3173,12 +5034,14 @@ contract MidnightAdapterTest is Test {
         // Sell 0.5e18 credit by taking an external buy offer, proceeds forwarded to the vault.
         Offer memory buyOffer = makeExternalOffer(market, true, 0.5e18, MAX_TICK);
         vm.prank(signerAllocator);
-        adapter.take(buyOffer, "", uint256(buyOffer.maxUnits));
+        adapter.take(buyOffer, "", uint256(buyOffer.maxUnits), "");
 
         uint128 marketNetCredit = adapter.marketData(marketId).netCredit;
         assertEq(marketNetCredit, 0.5e18, "netCredit after sell");
         assertEq(realVault.allocation(adapter.adapterId()), 0.5e18, "allocation after sell");
         assertEq(loanToken.balanceOf(address(realVault)), 9.5e18, "proceeds back in the vault");
+        assertGe(loanToken.allowance(address(adapter), address(realVault)), type(uint96).max / 2, "vault allowance");
+        assertGe(loanToken.allowance(address(adapter), address(midnight)), type(uint96).max / 2, "midnight allowance");
     }
 
     /// forge-config: default.isolate = true
@@ -3212,7 +5075,7 @@ contract MidnightAdapterTest is Test {
         Offer memory boughtOffer = buyOnRealVault(7 days, 1e18);
         Offer memory offer = makeSellOffer(boughtOffer.market, 1e18, MAX_TICK);
         deal(address(loanToken), address(this), 2e18);
-        loanToken.approve(address(midnight), type(uint256).max);
+        SafeERC20Lib.safeApprove(address(loanToken), address(midnight), type(uint256).max);
 
         this.takeWithAccrual(offer, ratify([offer], signerAllocator), taker, address(this));
 
@@ -3227,8 +5090,7 @@ contract MidnightAdapterTest is Test {
         returns (bytes32)
     {
         assertEq(msg.sender, address(midnight));
-        vm.expectRevert(IMidnightAdapterBase.OtherSellInProgress.selector);
-        adapter.realAssets();
+        assertEq(adapter.realAssets(), 1e18, "valued as before the trade");
         assertEq(loanToken.balanceOf(address(realVault)), 9e18, "payment has not arrived");
         assertEq(realVault.totalAssets(), 10e18, "vault valuation fixed before the trade");
         realVault.deposit(1e18, recipient);
@@ -3260,8 +5122,8 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    /// @dev A market whose oracle permanently reverts cannot be abandoned beyond the shortfall allowance.
-    function testCannotAbandonMarketWithRevertingOracleFromMaturity() public {
+    /// @dev A market whose oracle permanently reverts can be abandoned from maturity after forceSellable is set.
+    function testAbandonMarketWithRevertingOracleFromMaturity() public {
         setUpRealVault();
         Offer memory boughtOffer = buyOnRealVault(7 days, 1e18);
         bytes32 marketId = _marketId(boughtOffer.market);
@@ -3273,9 +5135,7 @@ contract MidnightAdapterTest is Test {
         midnight.liquidate(boughtOffer.market, 0, 0, 0, taker, true, address(this), address(0), "");
         assertEq(midnight.lossFactor(marketId), 0, "loss not realized");
         assertEq(realVault.totalAssets(), 10e18, "market still fully valued");
-        assertEq(
-            adapter.maxSellRate(keccak256(abi.encode(boughtOffer.market.collateralParams))), 0, "default maximum rate"
-        );
+        assertEq(adapter.shortfallAllowance(), type(uint128).max, "sales with shortfall allowed");
         bytes32[] memory marketIds = adapter.ids(boughtOffer.market);
         for (uint256 i = 0; i < marketIds.length; i++) {
             assertEq(realVault.allocation(marketIds[i]), 1e18, "allocation");
@@ -3284,7 +5144,7 @@ contract MidnightAdapterTest is Test {
         address buyer = makeAddr("buyer");
         Offer memory sellOffer = makeSellOffer(boughtOffer.market, 1e18, 0);
         bytes memory data = ratify([sellOffer], signerAllocator);
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
+        vm.expectRevert(IMidnightAdapterBase.NetSellRateTooHigh.selector);
         this.takeWithAccrual(sellOffer, data, buyer, address(0));
 
         assertEq(midnight.credit(marketId, address(adapter)), 1e18, "adapter credit unchanged");
@@ -3295,18 +5155,24 @@ contract MidnightAdapterTest is Test {
         for (uint256 i = 0; i < marketIds.length; i++) {
             assertEq(realVault.allocation(marketIds[i]), 1e18, "allocation unchanged");
         }
+
+        setForceSellable(marketId);
+        this.takeWithAccrual(sellOffer, data, buyer, address(0));
+
+        assertEq(midnight.credit(marketId, address(adapter)), 0, "adapter credit sold");
+        assertEq(midnight.credit(marketId, buyer), 1e18, "buyer received credit");
+        assertEq(adapter.marketIdsLength(), 0, "market removed");
+        assertEq(adapter.realAssets(), 0, "adapter realAssets cleared");
+        assertEq(adapter.marketData(marketId).forceSellable, true, "setting retained");
+        assertEq(realVault.totalAssets(), 9e18, "loss realized");
+        for (uint256 i = 0; i < marketIds.length; i++) {
+            assertEq(realVault.allocation(marketIds[i]), 0, "allocation cleared");
+        }
     }
 
     /* WITHDRAW TO VAULT */
 
-    function testWithdrawToVaultByAnyone(address caller) public {
-        Offer memory boughtOffer = buy(7 days, 1e18);
-
-        vm.prank(caller);
-        adapter.withdrawToVault(boughtOffer.market, 0);
-    }
-
-    function testWithdrawToVaultOK(address caller) public {
+    function testWithdrawToVaultOK() public {
         Offer memory boughtOffer = buy(7 days, 1e18);
         bytes32 marketId = _marketId(boughtOffer.market);
         uint128 creditBefore = adapter.marketData(marketId).netCredit;
@@ -3315,20 +5181,44 @@ contract MidnightAdapterTest is Test {
         skip(7 days);
 
         deal(address(loanToken), address(this), 1e18);
-        loanToken.approve(address(midnight), type(uint256).max);
+        SafeERC20Lib.safeApprove(address(loanToken), address(midnight), type(uint256).max);
         midnight.repay(boughtOffer.market, 1e18, taker, address(0), "");
 
         uint256 withdrawAmount = 0.5e18;
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.WithdrawToVault(marketId, withdrawAmount, creditBefore - withdrawAmount, 0.005e18);
-        vm.prank(caller);
-        adapter.withdrawToVault(boughtOffer.market, withdrawAmount);
-        assertEq(adapter.shortfallAllowance(), 0.005e18, "shortfallAllowance");
+        emit IMidnightAdapterBase.WithdrawToVault(marketId, withdrawAmount, creditBefore - withdrawAmount);
+        withdrawToVault(boughtOffer.market, withdrawAmount);
 
         uint128 creditAfter = adapter.marketData(marketId).netCredit;
         assertEq(creditAfter, creditBefore - withdrawAmount, "netCredit");
         assertEq(adapter.realAssets(), creditBefore - withdrawAmount, "realAssets");
         assertEq(loanToken.balanceOf(address(parentVault)), vaultBalanceBefore + withdrawAmount, "vault balance");
+        assertGe(loanToken.allowance(address(adapter), address(parentVault)), type(uint96).max / 2, "vault allowance");
+        assertGe(loanToken.allowance(address(adapter), address(midnight)), type(uint96).max / 2, "midnight allowance");
+    }
+
+    function testWithdrawToVaultRestoresLowAllowance() public {
+        Offer memory boughtOffer = buy(7 days, 1e18);
+        bytes32 marketId = _marketId(boughtOffer.market);
+        uint128 creditBefore = adapter.marketData(marketId).netCredit;
+
+        skip(7 days);
+
+        deal(address(loanToken), address(this), 1e18);
+        SafeERC20Lib.safeApprove(address(loanToken), address(midnight), type(uint256).max);
+        midnight.repay(boughtOffer.market, 1e18, taker, address(0), "");
+
+        vm.prank(address(adapter));
+        SafeERC20Lib.safeApprove(address(loanToken), address(parentVault), 0);
+
+        vm.prank(address(adapter));
+        SafeERC20Lib.safeApprove(address(loanToken), address(parentVault), 1);
+
+        uint256 withdrawAmount = 0.5e18;
+        withdrawToVault(boughtOffer.market, withdrawAmount);
+
+        assertEq(adapter.marketData(marketId).netCredit, creditBefore - withdrawAmount, "netCredit after withdrawal");
+        assertGe(loanToken.allowance(address(adapter), address(parentVault)), type(uint96).max / 2, "vault allowance");
     }
 
     function testWithdrawToVaultAfterLoss() public {
@@ -3337,15 +5227,14 @@ contract MidnightAdapterTest is Test {
 
         // The borrower repays 0.7e18 and defaults on the rest.
         deal(address(loanToken), address(this), 0.7e18);
-        loanToken.approve(address(midnight), type(uint256).max);
+        SafeERC20Lib.safeApprove(address(loanToken), address(midnight), type(uint256).max);
         midnight.repay(boughtOffer.market, 0.7e18, taker, address(0), "");
         OracleMock(storedCollaterals[0].oracle).setPrice(0);
         OracleMock(storedCollaterals[1].oracle).setPrice(0);
         midnight.liquidate(boughtOffer.market, 0, 0, 0, taker, false, address(this), address(0), "");
         skip(7 days);
 
-        vm.prank(signerAllocator);
-        adapter.withdrawToVault(boughtOffer.market, 0.5e18);
+        withdrawToVault(boughtOffer.market, 0.5e18);
 
         // 0.5e18 withdrawn, 0.3e18 lost.
         uint128 netCredit = adapter.marketData(marketId).netCredit;
@@ -3355,29 +5244,6 @@ contract MidnightAdapterTest is Test {
     }
 
     /* SKIM */
-
-    function testSetSkimRecipientNotAuthorized(address caller) public {
-        vm.assume(caller != curator);
-        vm.expectRevert(IMidnightAdapterBase.NotAuthorized.selector);
-        vm.prank(caller);
-        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setSkimRecipient, (recipient)));
-    }
-
-    function testSetSkimRecipientNotTimelocked() public {
-        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
-        adapter.setSkimRecipient(recipient);
-    }
-
-    function testSetSkimRecipientTimelockNotExpired(uint256 timelockDuration) public {
-        timelockDuration = bound(timelockDuration, 1, 3650 days);
-        submitTimelock(IMidnightAdapterBase.setSkimRecipient.selector, timelockDuration);
-
-        vm.prank(curator);
-        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setSkimRecipient, (recipient)));
-
-        vm.expectRevert(IMidnightAdapterBase.TimelockNotExpired.selector);
-        adapter.setSkimRecipient(recipient);
-    }
 
     function testSetSkimRecipientOK() public {
         address newRecipient = makeAddr("newRecipient");
@@ -3409,33 +5275,6 @@ contract MidnightAdapterTest is Test {
     }
 
     /* NET CREDIT BOUNDS */
-
-    function testTotalNetCreditBounds() public {
-        uint256 maxMarkets = adapter.MAX_MARKETS();
-        uint256 maxTotalNetCredit = maxMarkets * type(uint128).max;
-        assertLe(maxTotalNetCredit, type(uint136).max);
-        assertLe((maxMarkets + 1) * type(uint128).max, type(uint136).max);
-        deal(address(loanToken), address(parentVault), maxTotalNetCredit);
-        deal(storedCollaterals[0].token, address(this), maxTotalNetCredit + type(uint128).max);
-        deal(storedCollaterals[1].token, address(this), maxTotalNetCredit + type(uint128).max);
-
-        Offer memory offer;
-        for (uint256 i = 1; i <= maxMarkets; i++) {
-            offer = buy(i, type(uint128).max);
-            assertEq(adapter.totalNetCredit(), i * type(uint128).max);
-        }
-        assertEq(adapter.marketIdsLength(), maxMarkets);
-
-        sellUnits(offer.market, type(uint128).max, MAX_TICK);
-        assertEq(adapter.totalNetCredit(), maxTotalNetCredit - type(uint128).max);
-        assertEq(adapter.marketIdsLength(), maxMarkets - 1);
-
-        buy(maxMarkets + 1, type(uint128).max);
-        assertEq(adapter.totalNetCredit(), maxTotalNetCredit);
-        assertEq(adapter.marketIdsLength(), maxMarkets);
-        assertEq(adapter.shortfallRefillPeriod(), 1 days);
-        assertEq(adapter.shortfallUpdatedAt(), vm.getBlockTimestamp());
-    }
 
     function testOnBuyNetCreditSumAboveUint128() public {
         Offer memory offer = buyMaxNetCredit();
@@ -3471,7 +5310,7 @@ contract MidnightAdapterTest is Test {
         uint256 assets = uint256(type(uint128).max) - 1;
 
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.Sell(marketId, assets, 1, 0, 0);
+        emit IMidnightAdapterBase.Sell(marketId, assets, assets, 1, 0, type(uint128).max);
         sell(offer.market, assets);
 
         assertEq(adapter.marketData(marketId).netCredit, 1, "market netCredit");
@@ -3484,13 +5323,12 @@ contract MidnightAdapterTest is Test {
         Offer memory boughtOffer = buyMaxNetCredit();
         bytes32 marketId = _marketId(boughtOffer.market);
         uint256 assets = uint256(type(uint128).max) - 1;
-        (Offer memory offer, bytes32 root_) = makeForceDeallocateOffer(boughtOffer.market, assets);
+        deal(address(loanToken), address(this), assets);
 
-        loanToken.approve(address(adapter), assets);
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.ForceDeallocate(marketId, assets, 1, 0);
+        emit IMidnightAdapterBase.ForceDeallocate(marketId, assets, 1);
         (, int256 change) = parentVault.forceDeallocate(
-            address(adapter), abi.encode(offer, abi.encode(root_, 0, proof([offer]))), assets, address(this)
+            address(adapter), abi.encode(boughtOffer.market, address(this)), assets, address(this)
         );
 
         assertEq(change, -int256(assets), "change");
@@ -3509,12 +5347,8 @@ contract MidnightAdapterTest is Test {
         vm.prank(taker);
         midnight.repay(offer.market, type(uint128).max, taker, address(0), "");
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.WithdrawToVault(
-            marketId, assets, 1, uint256(type(uint128).max).mulDivDown(0.005e18, 1e18)
-        );
-        vm.prank(signerAllocator);
-        adapter.withdrawToVault(offer.market, assets);
-        assertEq(adapter.shortfallAllowance(), uint256(type(uint128).max).mulDivDown(0.005e18, 1e18), "allowance");
+        emit IMidnightAdapterBase.WithdrawToVault(marketId, assets, 1);
+        withdrawToVault(offer.market, assets);
 
         assertEq(adapter.marketData(marketId).netCredit, 1, "market netCredit");
         assertEq(adapter.realAssets(), 1, "realAssets");
@@ -3522,792 +5356,484 @@ contract MidnightAdapterTest is Test {
         assertEq(loanToken.balanceOf(address(parentVault)), assets, "vault balance");
     }
 
-    /* SHORTFALL LIMITER */
-
-    function testShortfallParamsDefaultToZero() public {
-        VaultV2Mock newVault = new VaultV2Mock(address(loanToken), owner, curator, signerAllocator, address(0));
-        IMidnightAdapter newAdapter = IMidnightAdapter(factory.createMidnightAdapter(address(newVault)));
-        assertEq(newAdapter.maxShortfallRatio(), 0, "ratio");
-        assertEq(newAdapter.shortfallRefillPeriod(), 0, "period");
-    }
-
-    function testSetMaxShortfallRatio(uint256 ratio) public {
-        ratio = bound(ratio, 0, 1e18);
-        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
-        adapter.setMaxShortfallRatio(ratio);
-
-        vm.prank(curator);
-        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setMaxShortfallRatio, (1e18 + 1)));
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallRatioTooHigh.selector);
-        adapter.setMaxShortfallRatio(1e18 + 1);
-
-        vm.prank(curator);
-        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setMaxShortfallRatio, (ratio)));
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.SetMaxShortfallRatio(ratio, 0);
-        adapter.setMaxShortfallRatio(ratio);
-        assertEq(adapter.maxShortfallRatio(), ratio);
-    }
-
-    function testSetShortfallRefillPeriod(uint256 period) public {
-        period = bound(period, 0, type(uint40).max);
-        vm.expectRevert(IMidnightAdapterBase.DataNotTimelocked.selector);
-        adapter.setShortfallRefillPeriod(period);
-
-        vm.prank(curator);
-        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setShortfallRefillPeriod, (period)));
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.SetShortfallRefillPeriod(period, 0);
-        adapter.setShortfallRefillPeriod(period);
-        assertEq(adapter.shortfallRefillPeriod(), period);
-    }
-
-    function testSetShortfallRefillPeriodOverflow(uint256 period) public {
-        period = bound(period, uint256(type(uint40).max) + 1, type(uint256).max);
-        vm.prank(curator);
-        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setShortfallRefillPeriod, (period)));
+    function testBuyMaturityOverflow() public {
+        vm.warp(uint256(type(uint48).max) - 1 days);
+        Offer memory offer = makeBuyOffer(2 days, 1e18, MAX_TICK);
+        midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
+        midnight.supplyCollateral(offer.market, 1, offer.maxUnits, taker);
         vm.expectRevert(ErrorsLib.CastOverflow.selector);
-        adapter.setShortfallRefillPeriod(period);
+        take(offer);
     }
 
-    function testShortfallStoragePacking() public {
-        Offer memory offer = buyMaxNetCredit();
-        skip(12 hours);
-        setShortfallRefillPeriod(type(uint40).max);
-        setMinBuyRate(type(uint64).max);
-        setUpMaxTtm(type(uint32).max);
+    /* SALE SHORTFALL */
 
-        vm.record();
-        assertEq(adapter.totalNetCredit(), type(uint128).max);
-        assertEq(adapter.shortfallRefillPeriod(), type(uint40).max);
-        assertEq(adapter.shortfallUpdatedAt(), vm.getBlockTimestamp());
-        assertEq(adapter.maxTtm(), type(uint32).max);
-        (bytes32[] memory creditReads,) = vm.accesses(address(adapter));
-        assertEq(creditReads.length, 4);
-        assertEq(creditReads[0], creditReads[1], "credit and refill period share one slot");
-        assertEq(creditReads[0], creditReads[2], "credit and timestamp share one slot");
-        assertEq(creditReads[0], creditReads[3], "credit and maxTtm share one slot");
-
-        vm.record();
-        assertEq(adapter.maxShortfallRatio(), 0.005e18);
-        assertEq(adapter.shortfallAllowance(), uint256(type(uint128).max).mulDivDown(0.005e18, 1e18) / 2);
-        assertEq(adapter.minBuyRate(), type(uint64).max);
-        (bytes32[] memory allowanceReads,) = vm.accesses(address(adapter));
-        assertEq(allowanceReads.length, 3);
-        assertEq(allowanceReads[0], allowanceReads[1], "ratio and allowance share one slot");
-        assertEq(allowanceReads[0], allowanceReads[2], "ratio and minBuyRate share one slot");
-        assertNotEq(creditReads[0], allowanceReads[0]);
-
-        skip(12 hours);
-        adapter.withdrawToVault(offer.market, 0);
-        sellUnits(offer.market, 1e18, MAX_TICK);
-        assertEq(adapter.maxTtm(), type(uint32).max);
-        assertEq(adapter.minBuyRate(), type(uint64).max);
-    }
-
-    function testShortfallRefillsWithLongPeriod(uint256 period) public {
-        period = bound(period, uint256(type(uint24).max) + 1, type(uint40).max);
-        setShortfallRefillPeriod(period);
-        Offer memory offer = buy(30 days, 100e18);
-        skip(period / 2);
-        adapter.withdrawToVault(offer.market, 0);
-
-        assertEq(adapter.shortfallAllowance(), uint256(0.5e18).mulDivDown(period / 2, period));
-        assertEq(adapter.shortfallRefillPeriod(), period);
-        assertEq(adapter.shortfallUpdatedAt(), vm.getBlockTimestamp());
-        assertEq(adapter.totalNetCredit(), 100e18);
-    }
-
-    function testShortfallUpdatedAtUint48Max() public {
-        Offer memory offer = buy(30 days, 100e18);
-        vm.warp(type(uint48).max);
-        adapter.withdrawToVault(offer.market, 0);
-
-        assertEq(adapter.shortfallAllowance(), 0.5e18);
-        assertEq(adapter.shortfallUpdatedAt(), type(uint48).max);
-        assertEq(adapter.shortfallRefillPeriod(), 1 days);
-        assertEq(adapter.totalNetCredit(), 100e18);
-    }
-
-    function testSetShortfallParamsChangesBothParameters(bool zeroRatio) public {
-        if (zeroRatio) setShortfallParams(0, 0);
-        Offer memory offer = buy(30 days, 100e18);
-        skip(12 hours);
-
-        setShortfallParams(0.01e18, 12 hours);
-        uint256 allowance = zeroRatio ? 1e18 : 0.25e18;
-        assertEq(adapter.shortfallAllowance(), allowance);
-        assertEq(adapter.shortfallUpdatedAt(), vm.getBlockTimestamp());
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), allowance, "allowance preserved after parameter changes");
-
-        skip(3 hours);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), MathLib.min(1e18, allowance + 0.25e18));
-    }
-
-    function testSetShortfallParamsRefillsWithOldRatio(bool zeroRatio) public {
-        if (zeroRatio) setShortfallParams(0, 1 days);
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(zeroRatio ? 1 days : 12 hours);
-
-        setMaxShortfallRatio(0.01e18);
-
-        uint256 allowance = zeroRatio ? 0 : 0.25e18;
-        assertEq(adapter.shortfallAllowance(), allowance);
-        assertEq(adapter.shortfallUpdatedAt(), vm.getBlockTimestamp());
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 1e18, MAX_TICK / 2);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), allowance, "no retroactive refill");
-
-        skip(6 hours);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), allowance + 0.25e18, "new ratio applies going forward");
-    }
-
-    function testSetMaxShortfallRatioDefersClamp(bool disable) public {
-        Offer memory offer = buy(30 days, 100e18);
+    function testFullSaleBelowAmortizedValueReverts() public {
+        Offer memory offer = buy(30 days, 100e18, MAX_TICK / 2);
         skip(1 days);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), 0.5e18);
+        deal(address(loanToken), taker, 200e18);
+        assertGt(adapter.realAssets(), 100e18);
 
-        uint256 ratio = disable ? 0 : 0.001e18;
-        vm.prank(curator);
-        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setMaxShortfallRatio, (ratio)));
-        uint256 allowance = disable ? 0 : 0.1e18;
+        vm.expectRevert(IMidnightAdapterBase.ShortfallTooHigh.selector);
+        sellUnits(offer.market, 200e18, MAX_TICK / 2);
+
+        uint256 tick = TickLib.priceToTick(0.6e18, DEFAULT_TICK_SPACING);
+        uint256 proceeds = uint256(200e18).mulDivUp(TickLib.tickToPrice(tick), 1e18);
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.SetMaxShortfallRatio(ratio, 0.5e18);
-        adapter.setMaxShortfallRatio(ratio);
-        assertEq(adapter.shortfallAllowance(), 0.5e18, "clamp deferred until next update");
-
-        setMaxSellRate(offer.market, type(uint256).max);
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 2 * (allowance + 1), MAX_TICK / 2);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), allowance);
-
-        setShortfallParams(0.005e18, 1 days);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), allowance, "increasing the ratio cannot restore excess allowance");
-    }
-
-    function testSetShortfallParamsClampsOldCap() public {
-        Offer memory offer = buy(30 days, 100e18);
-        skip(1 days);
-        deal(address(loanToken), taker, 100e18);
-        sellUnits(offer.market, 80e18, MAX_TICK);
-        assertEq(adapter.shortfallAllowance(), 0.5e18, "stored allowance is not yet clamped");
-
-        setMaxShortfallRatio(0.01e18);
-        assertEq(adapter.shortfallAllowance(), 0.1e18, "clamp to old cap before increasing the ratio");
-    }
-
-    function testSetShortfallParamsRefillsWithOldPeriod(bool shorten) public {
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(6 hours);
-
-        uint256 period = shorten ? 12 hours : 2 days;
-        setShortfallRefillPeriod(period);
-
-        assertEq(adapter.shortfallAllowance(), 0.125e18);
-        assertEq(adapter.shortfallUpdatedAt(), vm.getBlockTimestamp());
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 0.5e18, MAX_TICK / 2);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), 0.125e18, "no retroactive refill");
-
-        skip(6 hours);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), 0.125e18 + uint256(0.5e18) * 6 hours / period);
-    }
-
-    function testSetShortfallParamsZeroPeriodTransitions(bool instantRefill) public {
-        if (!instantRefill) setShortfallParams(0.005e18, 0);
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(6 hours);
-
-        uint256 period = instantRefill ? 0 : 1 days;
-        vm.prank(curator);
-        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setShortfallRefillPeriod, (period)));
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.SetShortfallRefillPeriod(period, instantRefill ? 0.125e18 : 0.5e18);
-        adapter.setShortfallRefillPeriod(period);
-
-        assertEq(adapter.shortfallAllowance(), instantRefill ? 0.125e18 : 0.5e18);
-        assertEq(adapter.shortfallUpdatedAt(), vm.getBlockTimestamp());
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), 0.5e18);
-
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 1e18 + 2, MAX_TICK / 2);
-        sellUnits(offer.market, 1e18, MAX_TICK / 2);
-        assertEq(adapter.shortfallAllowance(), 0);
-
-        skip(6 hours);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), instantRefill ? 0.495e18 : 0.12375e18);
-    }
-
-    function testShortfallZeroRefillPeriodEnforcesRatio(uint256 ratio, bool takerSale) public {
-        ratio = bound(ratio, 0, 1e18);
-        setShortfallParams(ratio, 0);
-        Offer memory initial = buy(30 days, 100e18);
-
-        vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
-        sellUnits(initial.market, 40e18, MAX_TICK / 2);
-        setMaxSellRate(initial.market, type(uint256).max);
-
-        uint256 netCredit = 100e18;
-        for (uint256 i; i < 2; i++) {
-            Offer memory offer = takerSale
-                ? makeExternalOffer(initial.market, true, 40e18, MAX_TICK / 2)
-                : makeSellOffer(initial.market, 40e18, MAX_TICK / 2);
-            uint256 allowance = netCredit.mulDivDown(ratio, 1e18);
-            if (allowance < 20e18) {
-                vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-            } else {
-                vm.expectEmit(address(adapter));
-                emit IMidnightAdapterBase.Sell(
-                    _marketId(initial.market), 20e18, netCredit - 40e18, 20e18, allowance - 20e18
-                );
-            }
-            if (takerSale) {
-                vm.prank(signerAllocator);
-                adapter.take(offer, "", 40e18);
-            } else {
-                take(offer);
-            }
-            if (allowance >= 20e18) {
-                netCredit -= 40e18;
-                assertEq(adapter.shortfallAllowance(), allowance - 20e18);
-            }
-            assertEq(adapter.marketData(_marketId(initial.market)).netCredit, netCredit);
-        }
-
-        setShortfallRefillPeriod(1 days);
-        assertEq(adapter.shortfallAllowance(), netCredit.mulDivDown(ratio, 1e18));
-        assertEq(adapter.shortfallUpdatedAt(), vm.getBlockTimestamp());
-    }
-
-    function testShortfallZeroRatioRejectsShortfallWithInstantRefill() public {
-        setShortfallParams(0, 0);
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(1 days);
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 1e18, MAX_TICK / 2);
-        sellUnits(offer.market, 1e18, MAX_TICK);
-        assertEq(adapter.shortfallAllowance(), 0);
-    }
-
-    function testShortfallInstantRefillClampsToStoredCredit() public {
-        Offer memory offer = buy(30 days, 100e18);
-        skip(1 days);
-        setShortfallParams(0.005e18, 0);
-        assertEq(adapter.shortfallAllowance(), 0.5e18);
-
-        sellUnits(offer.market, 90e18, MAX_TICK);
-        assertEq(adapter.shortfallAllowance(), 0.5e18);
-        skip(1 days);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), 0.05e18, "instant refill uses reduced credit");
-
-        setShortfallParams(0.005e18, 1 days);
-        assertEq(adapter.shortfallAllowance(), 0.05e18);
-    }
-
-    function testShortfallLongRefillPeriodCapsAllowance() public {
-        setShortfallParams(0.005e18, type(uint24).max);
-        Offer memory offer = buy(365 days, 100e18);
-        skip(type(uint24).max / 2);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), uint256(0.5e18).mulDivDown(type(uint24).max / 2, type(uint24).max));
-        skip(type(uint24).max);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), 0.5e18);
-    }
-
-    function testShortfallMaxRatio() public {
-        setShortfallParams(0.1e18, 1 days);
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        deal(address(loanToken), taker, 50e18);
-        skip(1 days);
-        sellUnits(offer.market, 19e18, MAX_TICK / 2);
-        skip(1 days);
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 18e18, MAX_TICK / 2);
-    }
-
-    function testShortfallRefillsLinearly(uint256 elapsed, uint256 offset) public {
-        elapsed = bound(elapsed, 0, 2 days);
-        offset = bound(offset, 0, 1 days - 1);
-        vm.warp(10 days + offset);
-        Offer memory offer = buy(30 days, 100e18);
-        bytes32 marketId = _marketId(offer.market);
-        assertEq(adapter.maxShortfallRatio(), 0.005e18);
-        assertEq(adapter.shortfallRefillPeriod(), 1 days);
-        assertEq(adapter.shortfallAllowance(), 0);
-        assertEq(adapter.shortfallUpdatedAt(), vm.getBlockTimestamp());
-
-        skip(elapsed);
-        assertEq(adapter.shortfallAllowance(), 0, "stored state is not refreshed");
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), uint256(0.5e18) * MathLib.min(elapsed, 1 days) / 1 days);
-        assertEq(adapter.shortfallUpdatedAt(), vm.getBlockTimestamp());
-    }
-
-    function testShortfallBeforeRefillReverts(bool takerSale) public {
-        Offer memory initial = buy(30 days, 100e18);
-        setMaxSellRate(initial.market, type(uint256).max);
-        Offer memory offer = takerSale
-            ? makeExternalOffer(initial.market, true, 1e18, MAX_TICK / 2)
-            : makeSellOffer(initial.market, 1e18, MAX_TICK / 2);
-
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        if (takerSale) {
-            vm.prank(signerAllocator);
-            adapter.take(offer, "", 1e18);
-        } else {
-            take(offer);
-        }
-        assertEq(adapter.marketData(_marketId(initial.market)).netCredit, 100e18);
-    }
-
-    function testShortfallAtLimit(bool takerSale) public {
-        Offer memory initial = buy(30 days, 100e18);
-        setMaxSellRate(initial.market, type(uint256).max);
-        skip(1 days);
-        Offer memory offer = takerSale
-            ? makeExternalOffer(initial.market, true, 1e18, MAX_TICK / 2)
-            : makeSellOffer(initial.market, 1e18, MAX_TICK / 2);
-        deal(address(loanToken), taker, 100e18);
-
-        if (takerSale) {
-            vm.prank(signerAllocator);
-            adapter.take(offer, "", 1e18);
-        } else {
-            take(offer);
-        }
-        bytes32 marketId = _marketId(initial.market);
-        assertEq(adapter.shortfallAllowance(), 0);
-        assertEq(adapter.marketData(marketId).netCredit, 99e18);
-
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(initial.market, 2, MAX_TICK / 2);
-        sellUnits(initial.market, 99e18, MAX_TICK);
-        assertEq(adapter.marketData(marketId).netCredit, 0, "zero-shortfall exit remains possible");
-        assertEq(adapter.shortfallAllowance(), 0);
-    }
-
-    function testShortfallAtLimitFromMaturity(bool takerSale, bool afterMaturity, bool zeroProceeds) public {
-        Offer memory initial = buy(30 days, 100e18);
-        skip(30 days + (afterMaturity ? 1 : 0));
-        uint256 soldCredit = zeroProceeds ? 0.5e18 : 1e18;
-        uint256 tick = zeroProceeds ? 0 : MAX_TICK / 2;
-        Offer memory offer = takerSale
-            ? makeExternalOffer(initial.market, true, soldCredit, MAX_TICK)
-            : makeSellOffer(initial.market, soldCredit, tick);
-        offer.tick = tick;
-        deal(address(loanToken), taker, 100e18);
-        uint256 vaultBalanceBefore = loanToken.balanceOf(address(parentVault));
-
-        if (takerSale) {
-            vm.prank(signerAllocator);
-            adapter.take(offer, "", soldCredit);
-        } else {
-            take(offer);
-        }
-        bytes32 marketId = _marketId(initial.market);
-        assertEq(adapter.shortfallAllowance(), 0, "shortfall charged from maturity");
-        assertEq(adapter.marketData(marketId).netCredit, 100e18 - soldCredit);
-        assertEq(
-            loanToken.balanceOf(address(parentVault)), vaultBalanceBefore + (zeroProceeds ? 0 : 0.5e18), "sale proceeds"
-        );
-
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(initial.market, 2, tick);
-        sellUnits(initial.market, 100e18 - soldCredit, MAX_TICK);
-        assertEq(adapter.marketData(marketId).netCredit, 0, "zero-shortfall exit remains possible");
-        assertEq(adapter.shortfallAllowance(), 0);
-    }
-
-    function testShortfallLimitFuzz(uint256 position, uint256 elapsed) public {
-        position = bound(position, 2, MAX_TEST_ASSETS);
-        elapsed = bound(elapsed, 0, 2 days);
-        Offer memory offer = buy(30 days, position);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(elapsed);
-        uint256 limit = position.mulDivDown(adapter.maxShortfallRatio(), 1e18);
-        limit = limit.mulDivDown(MathLib.min(elapsed, 1 days), 1 days);
-
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 2 * (limit + 1), MAX_TICK / 2);
-        if (limit > 0) sellAndRebuyWithShortfall(offer.market, limit);
-
-        assertEq(adapter.shortfallAllowance(), 0);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, position - limit);
-    }
-
-    function testShortfallMaxNetCredit() public {
-        Offer memory offer = buyMaxNetCredit();
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(1 days);
-        uint256 limit = uint256(type(uint128).max).mulDivDown(adapter.maxShortfallRatio(), 1e18);
-        sellAndRebuyWithShortfall(offer.market, limit);
-        assertEq(adapter.shortfallAllowance(), 0);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, type(uint128).max - limit);
-    }
-
-    /// forge-config: default.isolate = true
-    function testShortfallLargePositionRemainsUsable(uint256 action) public {
-        action = bound(action, 0, 5);
-        setUpRealVault();
-        setShortfallParams(0.1e18, 1 days);
-        uint256 assets = 10 * (uint256(type(uint112).max) + 1);
-        deal(address(loanToken), address(this), assets);
-        realVault.deposit(assets, address(this));
-        deal(storedCollaterals[0].token, address(this), assets);
-        deal(storedCollaterals[1].token, address(this), assets);
-        Offer memory offer = buyOnRealVault(30 days, assets);
-        assertEq(realVault.allocation(adapter.adapterId()), assets);
-        skip(1 days);
-
-        uint256 expectedNetCredit = assets;
-        if (action == 0) {
-            buyOnRealVault(29 days, 1e18);
-            expectedNetCredit += 1e18;
-        } else if (action == 1) {
-            sellUnits(offer.market, assets / 2, MAX_TICK);
-            expectedNetCredit -= assets / 2;
-        } else if (action == 2) {
-            vm.prank(taker);
-            midnight.repay(offer.market, assets / 2, taker, address(0), "");
-            adapter.withdrawToVault(offer.market, assets / 2);
-            expectedNetCredit -= assets / 2;
-        } else if (action == 3) {
-            forceDeallocateOnRealVault(offer.market, assets / 2);
-            expectedNetCredit -= assets / 2;
-        } else if (action == 4) {
-            setShortfallParams(0, 1 days);
-            assertEq(adapter.maxShortfallRatio(), 0);
-        } else {
-            setShortfallParams(0.1e18, 0);
-            assertEq(adapter.shortfallRefillPeriod(), 0);
-        }
-        assertEq(adapter.shortfallAllowance(), action == 4 ? 0 : assets / 10);
-        assertEq(adapter.shortfallUpdatedAt(), vm.getBlockTimestamp());
-        assertEq(adapter.totalNetCredit(), expectedNetCredit);
-        assertEq(realVault.allocation(adapter.adapterId()), expectedNetCredit);
-    }
-
-    function testShortfallAccumulatesAcrossSales() public {
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(1 days);
-        deal(address(loanToken), taker, 100e18);
-        sellUnits(offer.market, 0.5e18, MAX_TICK / 2);
-        assertEq(adapter.shortfallAllowance(), 0.25e18);
-
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 0.5e18 + 2, MAX_TICK / 2);
-        sellUnits(offer.market, 0.5e18, MAX_TICK / 2);
-        assertEq(adapter.shortfallAllowance(), 0);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 99e18);
-    }
-
-    function testShortfallNoMidnightReset() public {
-        vm.warp(1);
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        vm.warp(2 days - 1);
-        sellAndRebuyWithShortfall(offer.market, 0.5e18);
-
-        vm.warp(2 days);
-        uint256 refill = uint256(0.4975e18) / 1 days;
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 2 * (refill + 1), MAX_TICK / 2);
-        sellAndRebuyWithShortfall(offer.market, refill);
-        assertEq(adapter.shortfallAllowance(), 0);
-    }
-
-    function testShortfallRefillAfterPartialSpend() public {
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(1 days);
-        sellAndRebuyWithShortfall(offer.market, 0.25e18);
-        bytes32 marketId = _marketId(offer.market);
-        assertEq(adapter.shortfallAllowance(), 0.25e18);
-
-        skip(6 hours);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), 0.25e18 + 0.49875e18 / 4);
-        skip(6 hours);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), 0.49875e18, "refill uses full cap, not missing allowance");
-    }
-
-    function testShortfallDoesNotBankUnusedDays(uint256 elapsed) public {
-        elapsed = bound(elapsed, 1 days, 18249 days);
-        Offer memory offer = buy(2 * elapsed + 1 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(elapsed);
-
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 2 * (0.5e18 + 1), MAX_TICK / 2);
-        sellAndRebuyWithShortfall(offer.market, 0.5e18);
-        skip(elapsed);
-        sellAndRebuyWithShortfall(offer.market, 0.4975e18);
-        assertEq(adapter.shortfallAllowance(), 0);
-    }
-
-    function testShortfallBuyOnlyIncreasesFutureRefill() public {
-        Offer memory offer = buy(30 days, 100e18);
-        skip(12 hours);
-        Offer memory additionalOffer = makeBuyOffer(offer.market.maturity - block.timestamp, 900e18, MAX_TICK);
-        additionalOffer.group = bytes32(vm.randomUint());
-        midnight.supplyCollateral(offer.market, 0, 900e18, taker);
-        midnight.supplyCollateral(offer.market, 1, 900e18, taker);
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.Buy(_marketId(offer.market), 900e18, 900e18, 1000e18, 0.25e18);
-        take(additionalOffer);
-        bytes32 marketId = _marketId(offer.market);
-        assertEq(adapter.shortfallAllowance(), 0.25e18, "elapsed time uses old credit");
-
-        skip(1 hours);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), 0.25e18 + uint256(5e18) / 24);
-    }
-
-    function testShortfallRefillUsesStoredCredit(uint256 credit) public {
-        credit = bound(credit, 1, 100e18);
-        Offer memory offer = buy(30 days, 100e18);
-        skip(12 hours);
-        setMidnightCredit(_marketId(offer.market), address(adapter), credit);
-
-        adapter.withdrawToVault(offer.market, 0);
-        uint256 limit = uint256(100e18).mulDivDown(adapter.maxShortfallRatio(), 1e18);
-        assertEq(adapter.shortfallAllowance(), limit / 2);
-        assertEq(adapter.totalNetCredit(), credit);
-
-        skip(12 hours);
-        adapter.withdrawToVault(offer.market, 0);
-        uint256 newLimit = credit.mulDivDown(adapter.maxShortfallRatio(), 1e18);
-        assertEq(adapter.shortfallAllowance(), MathLib.min(newLimit, limit / 2 + newLimit / 2));
-    }
-
-    function testShortfallSameBlockCreditCannotInflateAllowance() public {
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(12 hours);
-        buyAdditionalCredit(offer.market, 900e18);
-        bytes32 marketId = _marketId(offer.market);
-
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 2 * (0.25e18 + 1), MAX_TICK / 2);
-        deal(address(loanToken), taker, 900e18);
-        sellUnits(offer.market, 900e18, MAX_TICK);
-        assertEq(adapter.shortfallAllowance(), 0.25e18);
-
-        skip(12 hours);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), 0.5e18);
-    }
-
-    function testShortfallSaleClampsAllowance() public {
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(12 hours);
-        deal(address(loanToken), taker, 100e18);
-        sellUnits(offer.market, 10e18, MAX_TICK);
-        assertEq(adapter.shortfallAllowance(), 0.25e18, "refill precedes reduction");
-
-        sellUnits(offer.market, 80e18, MAX_TICK);
-        assertEq(adapter.shortfallAllowance(), 0.25e18, "stored allowance is not yet clamped");
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 2 * (0.05e18 + 1), MAX_TICK / 2);
-        skip(6 hours);
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 2 * (0.05e18 + 1), MAX_TICK / 2);
-        sellAndRebuyWithShortfall(offer.market, 0.05e18);
-        assertEq(adapter.shortfallAllowance(), 0);
-    }
-
-    function testShortfallWithdrawalClampsAllowance() public {
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(12 hours);
-        deal(address(loanToken), address(this), 90e18);
-        loanToken.approve(address(midnight), 90e18);
-        midnight.repay(offer.market, 90e18, taker, address(0), "");
-
-        adapter.withdrawToVault(offer.market, 10e18);
-        assertEq(adapter.shortfallAllowance(), 0.25e18, "refill precedes withdrawal");
-        adapter.withdrawToVault(offer.market, 80e18);
-        assertEq(adapter.shortfallAllowance(), 0.25e18, "stored allowance is not yet clamped");
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 2 * (0.05e18 + 1), MAX_TICK / 2);
-        sellAndRebuyWithShortfall(offer.market, 0.05e18);
-        assertEq(adapter.shortfallAllowance(), 0);
-    }
-
-    function testShortfallForceDeallocateClampsAllowance() public {
-        Offer memory initial = buy(30 days, 100e18);
-        setMaxSellRate(initial.market, type(uint256).max);
-        skip(12 hours);
-        (Offer memory offer, bytes32 root_) = makeForceDeallocateOffer(initial.market, 10e18);
-        loanToken.approve(address(adapter), 10e18);
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.ForceDeallocate(_marketId(initial.market), 10e18, 90e18, 0.25e18);
-        parentVault.forceDeallocate(
-            address(adapter), abi.encode(offer, abi.encode(root_, 0, proof([offer]))), 10e18, address(this)
-        );
-        assertEq(adapter.shortfallAllowance(), 0.25e18, "refill precedes forced sale");
-
-        (offer, root_) = makeForceDeallocateOffer(initial.market, 80e18);
-        loanToken.approve(address(adapter), 80e18);
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.ForceDeallocate(_marketId(initial.market), 80e18, 10e18, 0.25e18);
-        parentVault.forceDeallocate(
-            address(adapter), abi.encode(offer, abi.encode(root_, 0, proof([offer]))), 80e18, address(this)
-        );
-        assertEq(adapter.shortfallAllowance(), 0.25e18, "stored allowance is not yet clamped");
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(initial.market, 2 * (0.05e18 + 1), MAX_TICK / 2);
-        sellAndRebuyWithShortfall(initial.market, 0.05e18);
-        assertEq(adapter.shortfallAllowance(), 0);
-    }
-
-    function testShortfallBuyCannotRestoreUnclampedAllowance() public {
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(12 hours);
-        deal(address(loanToken), taker, 100e18);
-        sellUnits(offer.market, 90e18, MAX_TICK);
-        assertEq(adapter.shortfallAllowance(), 0.25e18);
-
-        buyAdditionalCredit(offer.market, 90e18);
-        assertEq(adapter.shortfallAllowance(), 0.05e18, "clamp uses pre-purchase credit");
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 2 * (0.05e18 + 1), MAX_TICK / 2);
-        sellAndRebuyWithShortfall(offer.market, 0.05e18);
-        assertEq(adapter.shortfallAllowance(), 0);
-    }
-
-    function testShortfallBuyAfterDefaultUsesStoredCredit(bool fullAllowance) public {
-        Offer memory offer = buy(30 days, 100e18);
-        skip(fullAllowance ? 1 days : 12 hours);
-        if (fullAllowance) adapter.withdrawToVault(offer.market, 0);
-        this.realizeDefault(offer.market, ORACLE_PRICE_SCALE / 4);
-        uint256 remaining = adapter.realAssets();
-        assertLt(remaining, 100e18);
-        assertGt(remaining, 0);
-        OracleMock(storedCollaterals[0].oracle).setPrice(ORACLE_PRICE_SCALE);
-        OracleMock(storedCollaterals[1].oracle).setPrice(ORACLE_PRICE_SCALE);
-
-        buyAdditionalCredit(offer.market, 100e18 - remaining);
-        uint256 limit = uint256(100e18).mulDivDown(adapter.maxShortfallRatio(), 1e18);
-        assertEq(adapter.shortfallAllowance(), fullAllowance ? limit : limit / 2);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 100e18);
-    }
-
-    function testShortfallSaleAfterDefaultUsesStoredCredit() public {
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(1 days);
-        adapter.withdrawToVault(offer.market, 0);
-        this.realizeDefault(offer.market, ORACLE_PRICE_SCALE / 4);
-        uint256 remaining = adapter.realAssets();
-        uint256 limit = uint256(100e18).mulDivDown(adapter.maxShortfallRatio(), 1e18);
-
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 2 * (limit + 1), MAX_TICK / 2);
-        sellUnits(offer.market, 2 * limit, MAX_TICK / 2);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, remaining - 2 * limit);
-        assertEq(adapter.shortfallAllowance(), 0);
-
-        adapter.withdrawToVault(offer.market, 0);
-        skip(1 days);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.shortfallAllowance(), (remaining - 2 * limit).mulDivDown(adapter.maxShortfallRatio(), 1e18));
-    }
-
-    function testShortfallFullExitAndReentryStartsEmpty() public {
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(1 days);
-        sellAndRebuyWithShortfall(offer.market, 0.1e18);
-        assertEq(adapter.shortfallAllowance(), 0.4e18);
-        deal(address(loanToken), taker, 100e18);
-        sellUnits(offer.market, 99.9e18, MAX_TICK);
+        emit IMidnightAdapterBase.Sell(_marketId(offer.market), proceeds, 200e18, 0, 0, type(uint128).max);
+        sellUnits(offer.market, 200e18, tick);
         assertEq(adapter.marketIdsLength(), 0);
-        assertEq(adapter.shortfallAllowance(), 0.4e18, "stored allowance survives exit");
-
-        skip(1 days);
-        buyAdditionalCredit(offer.market, 100e18);
-        assertEq(adapter.shortfallAllowance(), 0);
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(offer.market, 2, MAX_TICK / 2);
+        assertEq(
+            abi.encode(adapter.marketData(_marketId(offer.market))), abi.encode(MarketData(0, 0, 0, 0, false, false, 0))
+        );
     }
 
-    function testShortfallIsGlobal() public {
-        Offer memory first = buy(30 days, 100e18);
-        setMaxSellRate(first.market, type(uint256).max);
-        Offer memory second = buy(31 days, 100e18);
-        skip(12 hours);
-        adapter.withdrawToVault(first.market, 0);
-        assertEq(adapter.shortfallAllowance(), 0.5e18, "refill uses total net credit");
-        skip(12 hours);
-        sellAndRebuyWithShortfall(first.market, 1e18);
-        assertEq(adapter.shortfallAllowance(), 0);
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(second.market, 2, MAX_TICK / 2);
-    }
+    function testFullSaleBelowAmortizedValueUsesOtherMarketRate() public {
+        (Offer memory offerA, Offer memory offerB) = buyShortfallMarkets();
+        bytes32 marketIdA = _marketId(offerA.market);
+        bytes32 marketIdB = _marketId(offerB.market);
+        MarketData memory dataA = adapter.marketData(marketIdA);
+        MarketData memory dataB = adapter.marketData(marketIdB);
+        uint256 ttmA = dataA.maturity - block.timestamp;
+        uint256 ttmB = dataB.maturity - block.timestamp;
+        uint256 amortizedValueA = uint256(dataA.netCredit).mulDivDown(WAD, WAD + dataA.netRate * ttmA);
+        uint256 assetsBefore = adapter.realAssets();
+        uint256 tick = TickLib.priceToTick(0.45e18, DEFAULT_TICK_SPACING);
+        uint256 proceeds = uint256(dataA.netCredit).mulDivUp(TickLib.tickToPrice(tick), WAD);
+        uint256 loss = amortizedValueA - proceeds;
+        uint256 amortizedValueB = uint256(dataB.netCredit).mulDivDown(WAD, WAD + dataB.netRate * ttmB);
+        uint256 capacityB = uint256(dataB.netCredit).zeroFloorSub(amortizedValueB);
+        uint256 newRateB =
+            (uint256(dataB.netCredit) - (amortizedValueB + loss)).mulDivDown(WAD, (amortizedValueB + loss) * ttmB);
+        assertGt(loss, 0, "sale has a shortfall");
+        assertLt(loss, capacityB, "market B can absorb the shortfall");
 
-    function testShortfallNewMarketSpendsSharedAllowance() public {
-        Offer memory first = buy(30 days, 100e18);
-        setMaxSellRate(first.market, type(uint256).max);
-        skip(1 days);
-        Offer memory second = buy(31 days, 100e18);
-        assertEq(adapter.shortfallAllowance(), 0.5e18, "purchase does not add allowance");
-        sellAndRebuyWithShortfall(second.market, 0.5e18);
-        assertEq(adapter.shortfallAllowance(), 0);
-    }
-
-    function testShortfallSelfFundedRollKeepsAllowance() public {
-        Offer memory offer = buy(30 days, 100e18);
-        skip(1 days);
-        deal(address(loanToken), address(this), 50e18);
-        loanToken.approve(address(midnight), 50e18);
-        midnight.repay(offer.market, 50e18, taker, address(0), "");
-        deal(address(loanToken), address(parentVault), 0);
-
-        Offer memory roll = makeBuyOffer(31 days, 50e18, MAX_TICK);
-        roll.callbackData = abi.encode(address(adapter), abi.encode(offer.market));
-        midnight.supplyCollateral(roll.market, 0, roll.maxUnits, taker);
-        midnight.supplyCollateral(roll.market, 1, roll.maxUnits, taker);
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.WithdrawToVault(_marketId(offer.market), 50e18, 50e18, 0.5e18);
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.Buy(_marketId(roll.market), 50e18, 50e18, 50e18, 0.5e18);
-        take(roll);
-        assertEq(adapter.shortfallAllowance(), 0.5e18, "shortfallAllowance");
+        emit IMidnightAdapterBase.ReduceRate(marketIdB, newRateB);
+        sellUnits(offerA.market, dataA.netCredit, tick);
 
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 50e18);
-        assertEq(adapter.marketData(_marketId(roll.market)).netCredit, 50e18);
-        assertEq(adapter.shortfallAllowance(), 0.5e18, "purchase counted before the withdrawal");
+        assertEq(adapter.marketData(marketIdB).netRate, newRateB, "market B rate decreased");
+        assertEq(adapter.marketIdsLength(), 1, "market A removed");
+        assertEq(adapter.marketIds(0), marketIdB, "market B remains");
+        assertApproxEqAbs(
+            adapter.realAssets(),
+            assetsBefore - proceeds,
+            uint256(dataB.netCredit) * ttmB / WAD + 3,
+            "only the received assets decrease realAssets"
+        );
     }
 
-    function testBuySelfFundedSameMarketEmitsFinalNetCredit() public {
+    struct ShortfallTestState {
+        Offer[] offers;
+        MarketData[] beforeData;
+        uint256[] values;
+        uint256[] expectedRates;
+        uint256 totalInterest;
+        uint256 shortfall;
+        uint256 absorbed;
+        uint256 reducedMarkets;
+    }
+
+    function expectedShortfallReduction(
+        uint256 credit,
+        uint256 amortizedValue,
+        uint256 ttm,
+        uint256 shortfall,
+        uint256 totalInterest
+    ) internal pure returns (uint256 rate, uint256 absorbed) {
+        uint256 value = amortizedValue + shortfall.mulDivUp(credit - amortizedValue, totalInterest);
+        rate = (credit - value).mulDivDown(WAD, value * ttm);
+        uint256 actualValue = credit.mulDivDown(WAD, WAD + rate * ttm);
+        assertGe(actualValue, value, "actual value covers target");
+        absorbed = actualValue - amortizedValue;
+    }
+
+    // also test early stopping when actual amortized value increase > shortfall
+    function testShortfallStopsAfterActualAbsorption(uint256 count, uint256 sold, bool largePosition) public {
+        count = bound(count, 2, 5);
+        sold = bound(sold, largePosition ? 8 : 4, 10);
+        ShortfallTestState memory state;
+        state.offers = new Offer[](count);
+        state.beforeData = new MarketData[](count);
+        state.values = new uint256[](count);
+        state.expectedRates = new uint256[](count);
+        for (uint256 i; i < count; i++) {
+            state.offers[i] = buyAtDiscount(allDurations[i], largePosition ? 100e18 : 100);
+            state.beforeData[i] = adapter.marketData(_marketId(state.offers[i].market));
+            uint256 credit = state.beforeData[i].netCredit - (i == 0 ? sold : 0);
+            state.values[i] = credit.mulDivDown(
+                WAD, WAD + state.beforeData[i].netRate * (state.beforeData[i].maturity - block.timestamp)
+            );
+            state.totalInterest += credit - state.values[i];
+        }
+        uint256 proceeds = sold.mulDivUp(TickLib.tickToPrice(MAX_TICK / 2), WAD);
+        state.shortfall = uint256(state.beforeData[0].netCredit)
+                .mulDivDown(WAD, WAD + state.beforeData[0].netRate * (state.beforeData[0].maturity - block.timestamp))
+            - state.values[0] - proceeds;
+        assertGt(state.shortfall, 0, "positive shortfall");
+        assertLe(state.shortfall, state.totalInterest, "sufficient interest");
+        for (uint256 i; i < count; i++) {
+            uint256 credit = state.beforeData[i].netCredit - (i == 0 ? sold : 0);
+            state.expectedRates[i] = state.beforeData[i].netRate;
+            if (state.absorbed >= state.shortfall || credit == state.values[i]) continue;
+            uint256 reduction;
+            (state.expectedRates[i], reduction) = expectedShortfallReduction(
+                credit,
+                state.values[i],
+                state.beforeData[i].maturity - block.timestamp,
+                state.shortfall,
+                state.totalInterest
+            );
+            if (largePosition) {
+                assertLt(
+                    state.shortfall.mulDivUp(credit - state.values[i], state.totalInterest),
+                    state.shortfall,
+                    "target alone does not cover shortfall"
+                );
+                assertGe(reduction, state.shortfall, "rate rounding covers shortfall");
+            }
+            state.absorbed += reduction;
+            state.reducedMarkets++;
+        }
+        assertGe(state.absorbed, state.shortfall, "actual absorption covers shortfall");
+        vm.recordLogs();
+        sellUnits(state.offers[0].market, sold, MAX_TICK / 2);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 reductions;
+        for (uint256 i; i < logs.length; i++) {
+            if (logs[i].emitter == address(adapter) && logs[i].topics[0] == keccak256("ReduceRate(bytes32,uint256)")) {
+                reductions++;
+            }
+        }
+        assertEq(reductions, state.reducedMarkets, "no rate updates after absorption");
+        for (uint256 i; i < count; i++) {
+            assertEq(
+                adapter.marketData(_marketId(state.offers[i].market)).netRate, state.expectedRates[i], "reference rate"
+            );
+        }
+    }
+
+    function testProportionalShortfall(uint256 soldPercent, bool thirdMarket) public {
+        soldPercent = bound(soldPercent, 1, 90);
+        Offer[] memory offers = new Offer[](thirdMarket ? 3 : 2);
+        offers[0] = buy(30 days, 100e18, MAX_TICK / 2);
+        offers[1] = buy(60 days, 150e18, MAX_TICK / 2);
+        if (thirdMarket) offers[2] = buy(90 days, 70e18, MAX_TICK / 3);
+        deal(address(loanToken), taker, 1_000e18);
+        skip(1 days);
+        uint256[3][] memory values = new uint256[3][](offers.length);
+        uint256 totalInterest;
+        uint256 sold = uint256(adapter.marketData(_marketId(offers[0].market)).netCredit) * soldPercent / 100;
+        uint256 tick = TickLib.priceToTick(0.45e18, DEFAULT_TICK_SPACING);
+        uint256 proceeds = sold.mulDivUp(TickLib.tickToPrice(tick), WAD);
+        uint256 shortfall;
+        uint256 tolerance;
+        for (uint256 i; i < offers.length; i++) {
+            withdrawToVault(offers[i].market, 0);
+            MarketData memory data = adapter.marketData(_marketId(offers[i].market));
+            uint256 ttm = data.maturity - block.timestamp;
+            uint256 credit = data.netCredit;
+            if (i == 0) credit -= sold;
+            uint256 divisor = WAD + data.netRate * ttm;
+            uint256 value = credit.mulDivDown(WAD, divisor);
+            if (i == 0) {
+                shortfall = uint256(data.netCredit).mulDivDown(WAD, divisor) - value - proceeds;
+            }
+            values[i] = [credit, value, ttm];
+            totalInterest += credit - value;
+            tolerance += credit * ttm / WAD + 3;
+        }
+        uint256 assetsBefore = adapter.realAssets();
+        uint256[] memory expectedRates = new uint256[](offers.length);
+        for (uint256 i; i < offers.length; i++) {
+            uint256 interest = values[i][0] - values[i][1];
+            uint256 share = shortfall.mulDivUp(interest, totalInterest);
+            assertApproxEqAbs(share, shortfall.mulDivDown(interest, totalInterest), 1, "proportional share");
+            uint256 newValue = values[i][1] + share;
+            expectedRates[i] = (values[i][0] - newValue).mulDivDown(WAD, newValue * values[i][2]);
+            vm.expectEmit(address(adapter));
+            emit IMidnightAdapterBase.ReduceRate(_marketId(offers[i].market), expectedRates[i]);
+        }
+        sellUnits(offers[0].market, sold, tick);
+        for (uint256 i; i < offers.length; i++) {
+            assertEq(adapter.marketData(_marketId(offers[i].market)).netRate, expectedRates[i], "proportional rate");
+        }
+        assertApproxEqAbs(adapter.realAssets(), assetsBefore - proceeds, tolerance, "only proceeds leave realAssets");
+    }
+
+    function testShortfallSharedAcrossTwoMarkets() public {
+        (Offer memory offerA, Offer memory offerB) = buyShortfallMarkets();
+        bytes32 marketIdA = _marketId(offerA.market);
+        bytes32 marketIdB = _marketId(offerB.market);
+        MarketData memory dataA = adapter.marketData(marketIdA);
+        MarketData memory dataB = adapter.marketData(marketIdB);
+        uint256 ttmA = dataA.maturity - block.timestamp;
+        uint256 ttmB = dataB.maturity - block.timestamp;
+        uint256 sold = uint256(dataA.netCredit) * 4 / 5;
+        uint256 remainingA = dataA.netCredit - sold;
+        uint256 tick = TickLib.priceToTick(0.2e18, DEFAULT_TICK_SPACING);
+        uint256 proceeds = sold.mulDivUp(TickLib.tickToPrice(tick), WAD);
+        uint256 remainingAmortizedValueA = remainingA.mulDivDown(WAD, WAD + dataA.netRate * ttmA);
+        uint256 loss =
+            uint256(dataA.netCredit).mulDivDown(WAD, WAD + dataA.netRate * ttmA) - remainingAmortizedValueA - proceeds;
+        uint256 capacityA = remainingA.zeroFloorSub(remainingAmortizedValueA);
+        uint256 amortizedValueB = uint256(dataB.netCredit).mulDivDown(WAD, WAD + dataB.netRate * ttmB);
+        uint256 capacityB = uint256(dataB.netCredit).zeroFloorSub(amortizedValueB);
+        uint256 amortizedValueAAfterReduction =
+            remainingAmortizedValueA + loss.mulDivUp(capacityA, capacityA + capacityB);
+        uint256 newRateA =
+            (remainingA - amortizedValueAAfterReduction).mulDivDown(WAD, amortizedValueAAfterReduction * ttmA);
+        uint256 reductionB = loss.mulDivUp(capacityB, capacityA + capacityB);
+        uint256 newRateB = (uint256(dataB.netCredit) - (amortizedValueB + reductionB))
+        .mulDivDown(WAD, (amortizedValueB + reductionB) * ttmB);
+        assertGt(loss, capacityA, "market A cannot absorb the full shortfall");
+        assertLt(reductionB, capacityB, "market B absorbs the rest");
+
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.ReduceRate(marketIdA, newRateA);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.ReduceRate(marketIdB, newRateB);
+        sellUnits(offerA.market, sold, tick);
+
+        assertEq(adapter.marketData(marketIdA).netRate, newRateA, "market A absorbs its proportional share");
+        assertEq(adapter.marketData(marketIdB).netRate, newRateB, "market B absorbs its proportional share");
+    }
+
+    function testProportionalShortfallUsesCurrentCreditAfterLoss() public {
+        (Offer memory offerA, Offer memory offerB) = buyShortfallMarkets();
+        bytes32 marketIdA = _marketId(offerA.market);
+        bytes32 marketIdB = _marketId(offerB.market);
+        MarketData memory dataA = adapter.marketData(marketIdA);
+        MarketData memory dataB = adapter.marketData(marketIdB);
+
+        this.realizeDefault(offerB.market, ORACLE_PRICE_SCALE / 4);
+        assertGt(midnight.lossFactor(marketIdB), 0, "market B has bad debt");
+        assertEq(adapter.marketData(marketIdB).netCredit, dataB.netCredit, "adapter cache remains unchanged");
+
+        (uint128 creditB, uint128 pendingFeeB,) =
+            midnight.updatePositionView(offerB.market, marketIdB, address(adapter));
+        uint256 netCreditB = creditB - pendingFeeB;
+        assertLt(netCreditB, dataB.netCredit, "loss reduced market B net credit");
+
+        uint256 ttmA = dataA.maturity - block.timestamp;
+        uint256 ttmB = dataB.maturity - block.timestamp;
+        uint256 sold = uint256(dataA.netCredit) * 4 / 5;
+        uint256 remainingA = dataA.netCredit - sold;
+        uint256 tick = TickLib.priceToTick(0.2e18, DEFAULT_TICK_SPACING);
+        uint256 proceeds = sold.mulDivUp(TickLib.tickToPrice(tick), WAD);
+        uint256 remainingAmortizedValueA = remainingA.mulDivDown(WAD, WAD + dataA.netRate * ttmA);
+        uint256 loss =
+            uint256(dataA.netCredit).mulDivDown(WAD, WAD + dataA.netRate * ttmA) - remainingAmortizedValueA - proceeds;
+        uint256 capacityA = remainingA.zeroFloorSub(remainingAmortizedValueA);
+        uint256 amortizedValueB = netCreditB.mulDivDown(WAD, WAD + dataB.netRate * ttmB);
+        uint256 capacityB = netCreditB.zeroFloorSub(amortizedValueB);
+        uint256 amortizedValueAAfterReduction =
+            remainingAmortizedValueA + loss.mulDivUp(capacityA, capacityA + capacityB);
+        uint256 newRateA =
+            (remainingA - amortizedValueAAfterReduction).mulDivDown(WAD, amortizedValueAAfterReduction * ttmA);
+        uint256 reductionB = loss.mulDivUp(capacityB, capacityA + capacityB);
+        uint256 newRateB =
+            (netCreditB - (amortizedValueB + reductionB)).mulDivDown(WAD, (amortizedValueB + reductionB) * ttmB);
+        uint256 staleAmortizedValueB = uint256(dataB.netCredit).mulDivDown(WAD, WAD + dataB.netRate * ttmB);
+        uint256 staleReductionB = loss.mulDivUp(
+            uint256(dataB.netCredit).zeroFloorSub(staleAmortizedValueB),
+            capacityA + uint256(dataB.netCredit).zeroFloorSub(staleAmortizedValueB)
+        );
+        uint256 staleRateB = (uint256(dataB.netCredit) - (staleAmortizedValueB + staleReductionB))
+        .mulDivDown(WAD, (staleAmortizedValueB + staleReductionB) * ttmB);
+        assertGt(loss, capacityA, "market A cannot absorb the full shortfall");
+        assertLt(reductionB, capacityB, "market B absorbs the rest");
+        assertNotEq(newRateB, staleRateB, "post-loss net credit changes the rate");
+
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.ReduceRate(marketIdA, newRateA);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.ReduceRate(marketIdB, newRateB);
+        sellUnits(offerA.market, sold, tick);
+
+        assertEq(adapter.marketData(marketIdB).netRate, newRateB, "market B rate uses post-loss net credit");
+    }
+
+    function testShortfallRevertsWhenAllMarketCapacityIsInsufficient() public {
+        (Offer memory offerA,) = buyShortfallMarkets();
+
+        uint256 tick = TickLib.priceToTick(0.01e18, DEFAULT_TICK_SPACING);
+        uint256 sold = adapter.marketData(_marketId(offerA.market)).netCredit;
+        vm.expectRevert(IMidnightAdapterBase.ShortfallTooHigh.selector);
+        sellUnits(offerA.market, sold, tick);
+    }
+
+    function testShortfallSkipsMaturedAndZeroRateMarkets() public {
+        Offer memory offerA = buy(60 days, 100e18, MAX_TICK / 2);
+        Offer memory matured = buy(1 days, 100e18, MAX_TICK / 2);
+        Offer memory minimum = buy(30 days, 100e18, MAX_TICK);
+        Offer memory absorber = buy(90 days, 100e18, MAX_TICK / 2);
+        bytes32 marketIdA = _marketId(offerA.market);
+        bytes32 maturedId = _marketId(matured.market);
+        bytes32 minimumId = _marketId(minimum.market);
+        bytes32 absorberId = _marketId(absorber.market);
+        uint256 maturedRate = adapter.marketData(maturedId).netRate;
+        deal(address(loanToken), taker, 1_000e18);
+        skip(2 days);
+        withdrawToVault(offerA.market, 0);
+        withdrawToVault(absorber.market, 0);
+
+        MarketData memory dataA = adapter.marketData(marketIdA);
+        MarketData memory dataAbsorber = adapter.marketData(absorberId);
+        uint256 ttmA = dataA.maturity - block.timestamp;
+        uint256 ttmAbsorber = dataAbsorber.maturity - block.timestamp;
+        uint256 amortizedValue = uint256(dataA.netCredit).mulDivDown(WAD, WAD + dataA.netRate * ttmA);
+        uint256 tick = TickLib.priceToTick(0.45e18, DEFAULT_TICK_SPACING);
+        uint256 proceeds = uint256(dataA.netCredit).mulDivUp(TickLib.tickToPrice(tick), WAD);
+        uint256 loss = amortizedValue - proceeds;
+        uint256 amortizedValueAbsorber =
+            uint256(dataAbsorber.netCredit).mulDivDown(WAD, WAD + dataAbsorber.netRate * ttmAbsorber);
+        uint256 newRate = (uint256(dataAbsorber.netCredit) - (amortizedValueAbsorber + loss))
+        .mulDivDown(WAD, (amortizedValueAbsorber + loss) * ttmAbsorber);
+        assertEq(adapter.marketData(maturedId).maturity, block.timestamp - 1 days, "market B has matured");
+        assertEq(adapter.marketData(minimumId).netRate, 0, "market C has zero rate");
+
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.ReduceRate(absorberId, newRate);
+        sellUnits(offerA.market, dataA.netCredit, tick);
+
+        assertEq(adapter.marketData(maturedId).netRate, maturedRate, "matured market skipped");
+        assertEq(adapter.marketData(minimumId).netRate, 0, "zero-rate market skipped");
+        assertEq(adapter.marketData(absorberId).netRate, newRate, "later market absorbs the shortfall");
+    }
+
+    function testShortfallAbsorbedByForceSellableMarkets() public {
+        (Offer memory offerA, Offer memory forceSellable) = buyShortfallMarkets();
+        MarketData memory dataA = adapter.marketData(_marketId(offerA.market));
+        MarketData memory forceSellableData = adapter.marketData(_marketId(forceSellable.market));
+        uint256 ttmA = dataA.maturity - block.timestamp;
+        uint256 ttmForceSellable = forceSellableData.maturity - block.timestamp;
+        uint256 amortizedValueA = uint256(dataA.netCredit).mulDivDown(WAD, WAD + dataA.netRate * ttmA);
+        uint256 tick = TickLib.priceToTick(0.45e18, DEFAULT_TICK_SPACING);
+        uint256 proceeds = uint256(dataA.netCredit).mulDivUp(TickLib.tickToPrice(tick), WAD);
+        uint256 shortfall = amortizedValueA - proceeds;
+        uint256 amortizedValueForceSellable =
+            uint256(forceSellableData.netCredit).mulDivDown(WAD, WAD + forceSellableData.netRate * ttmForceSellable);
+        uint256 capacity = uint256(forceSellableData.netCredit).zeroFloorSub(amortizedValueForceSellable);
+        assertGt(shortfall, 0, "sale has a shortfall");
+        assertLt(shortfall, capacity, "forceSellable market can absorb the shortfall");
+
+        setForceSellable(_marketId(forceSellable.market));
+        sellUnits(offerA.market, dataA.netCredit, tick);
+
+        assertLt(
+            adapter.marketData(_marketId(forceSellable.market)).netRate,
+            forceSellableData.netRate,
+            "forceSellable market absorbs the shortfall"
+        );
+    }
+
+    function testNestedShortfallSaleRevertsWithSaleInProgress() public {
+        Offer memory outer = buy(30 days, 100e18, MAX_TICK / 2);
+        Offer memory inner = buy(60 days, 100e18, MAX_TICK / 2);
+        Offer memory absorber = buy(90 days, 100e18, MAX_TICK / 2);
+        skip(1 days);
+        withdrawToVault(outer.market, 0);
+        withdrawToVault(inner.market, 0);
+        withdrawToVault(absorber.market, 0);
+
+        uint256 outerRate = adapter.marketData(_marketId(outer.market)).netRate;
+        uint256 absorberRate = adapter.marketData(_marketId(absorber.market)).netRate;
+        uint256 outerSold = assertNestedSaleCapacity(outer.market, inner.market, absorber.market);
+
+        SaleCallback callback = new SaleCallback(address(midnight), address(loanToken), address(parentVault));
+        deal(address(loanToken), address(callback), 1_000e18);
+        uint256 innerNetCredit = adapter.marketData(_marketId(inner.market)).netCredit;
+        pushNestedSell(callback, inner.market, IMidnightAdapterBase.OtherSellInProgress.selector);
+
+        callbackSale(makeSellOffer(outer.market, outerSold, MAX_TICK), callback);
+
+        assertEq(adapter.marketData(_marketId(outer.market)).netRate, outerRate, "outer rate is unchanged");
+        assertEq(adapter.marketData(_marketId(inner.market)).netCredit, innerNetCredit, "nested sale reverts");
+        assertEq(adapter.marketData(_marketId(absorber.market)).netRate, absorberRate, "third rate is unchanged");
+    }
+
+    function testShortfallUsesAmortizedValue() public {
+        Offer memory offer = buy(30 days, 100e18, MAX_TICK / 2);
+        skip(1 days);
+        withdrawToVault(offer.market, 0);
+        bytes32 marketId = _marketId(offer.market);
+        uint256 rate = adapter.marketData(marketId).netRate;
+        uint256 assetsBefore = adapter.realAssets();
+        uint256 tick = TickLib.priceToTick(0.45e18, DEFAULT_TICK_SPACING);
+        uint256 proceeds = uint256(10e18).mulDivUp(TickLib.tickToPrice(tick), 1e18);
+        uint256 shortfall = uint256(10e18).mulDivUp(1e18, 1e18 + rate * 29 days) - proceeds;
+        assertGt(shortfall, 0);
+
+        sellUnits(offer.market, 10e18, tick);
+        assertGe(adapter.realAssets(), assetsBefore - proceeds, "amortized value decreases by the proceeds");
+        assertLe(adapter.realAssets() - (assetsBefore - proceeds), 190e18 * 29 days / 1e18 + 2, "rounding");
+        assertEq(adapter.marketData(marketId).netCredit, 190e18);
+    }
+
+    function testSaleBelowAmortizedValue(uint256 elapsed, uint256 sold, uint256 sellPrice) public {
+        Offer memory offer = buy(30 days, 100e18, discountTick);
+        skip(bound(elapsed, 1 days, 30 days - 1));
+        bytes32 marketId = _marketId(offer.market);
+        uint256 netCredit = adapter.marketData(marketId).netCredit;
+        sold = bound(sold, 1, netCredit);
+        uint256 tick = TickLib.priceToTick(bound(sellPrice, 0.5e18, 1e18), DEFAULT_TICK_SPACING);
+        deal(address(loanToken), taker, netCredit);
+
+        withdrawToVault(offer.market, 0);
+        uint256 assetsBefore = adapter.realAssets();
+        uint256 balanceBefore = loanToken.balanceOf(address(parentVault));
+        uint256 ttm = offer.market.maturity - block.timestamp;
+        uint256 rate = adapter.marketData(marketId).netRate;
+        uint256 proceeds = sold.mulDivUp(TickLib.tickToPrice(tick), 1e18);
+        uint256 remainingValue = (netCredit - sold).mulDivDown(1e18, 1e18 + rate * ttm);
+        uint256 shortfall = (assetsBefore - remainingValue).zeroFloorSub(proceeds);
+        uint256 newAmortizedValue = remainingValue + shortfall;
+        bool interestExhausted = shortfall > 0 && newAmortizedValue > netCredit - sold;
+
+        if (interestExhausted) {
+            vm.expectRevert(IMidnightAdapterBase.ShortfallTooHigh.selector);
+        }
+        sellUnits(offer.market, sold, tick);
+
+        if (interestExhausted) {
+            assertEq(adapter.realAssets(), assetsBefore);
+            assertEq(loanToken.balanceOf(address(parentVault)), balanceBefore);
+        } else {
+            assertEq(loanToken.balanceOf(address(parentVault)), balanceBefore + proceeds);
+            uint256 expected = shortfall == 0 ? remainingValue : assetsBefore - proceeds;
+            assertGe(adapter.realAssets(), expected);
+            assertLe(adapter.realAssets() - expected, shortfall == 0 ? 0 : (netCredit - sold) * ttm / 1e18 + 2);
+        }
+    }
+
+    function testOperationEvents() public {
+        Offer memory offer = makeBuyOffer(30 days, 100e18, MAX_TICK);
+        midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
+        midnight.supplyCollateral(offer.market, 1, offer.maxUnits, taker);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.Buy(_marketId(offer.market), 100e18, 100e18, 100e18, 0);
+        take(offer);
+
+        skip(12 hours);
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.WithdrawToVault(_marketId(offer.market), 0, 100e18);
+        withdrawToVault(offer.market, 0);
+
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.Sell(_marketId(offer.market), 90e18, 90e18, 10e18, 0, type(uint128).max);
+        sellUnits(offer.market, 90e18, MAX_TICK);
+
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.Sell(_marketId(offer.market), 0.02e18, 0.02e18, 9.98e18, 0, type(uint128).max);
+        sellUnits(offer.market, 0.02e18, MAX_TICK);
+    }
+
+    function testBuySelfFundedSameMarketEmitsNetCreditBeforeNestedWithdrawal() public {
         Offer memory initial = buy(30 days, 100e18);
         bytes32 marketId = _marketId(initial.market);
         skip(1 days);
         deal(address(loanToken), address(this), 50e18);
-        loanToken.approve(address(midnight), 50e18);
+        SafeERC20Lib.safeApprove(address(loanToken), address(midnight), 50e18);
         midnight.repay(initial.market, 50e18, taker, address(0), "");
         deal(address(loanToken), address(parentVault), 0);
 
@@ -4318,170 +5844,264 @@ contract MidnightAdapterTest is Test {
         midnight.supplyCollateral(roll.market, 0, roll.maxUnits, taker);
         midnight.supplyCollateral(roll.market, 1, roll.maxUnits, taker);
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.WithdrawToVault(marketId, 50e18, 100e18, 0.5e18);
+        emit IMidnightAdapterBase.Buy(marketId, 50e18, 50e18, 150e18, 0);
         vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.Buy(marketId, 50e18, 50e18, 100e18, 0.5e18);
+        emit IMidnightAdapterBase.WithdrawToVault(marketId, 50e18, 100e18);
         take(roll);
 
         assertEq(adapter.marketData(marketId).netCredit, 100e18);
-        assertEq(adapter.shortfallAllowance(), 0.5e18);
     }
 
-    function testShortfallExitClampsSharedAllowance() public {
-        Offer memory first = buy(30 days, 100e18);
-        setMaxSellRate(first.market, type(uint256).max);
-        Offer memory second = buy(31 days, 100e18);
-        skip(1 days);
-        deal(address(loanToken), taker, 101e18);
-        sellUnits(second.market, 100e18, MAX_TICK);
-        assertEq(adapter.shortfallAllowance(), 1e18, "stored allowance is not yet clamped");
-        vm.expectRevert(IMidnightAdapterBase.MaxShortfallExceeded.selector);
-        sellUnits(first.market, 2 * (0.5e18 + 1), MAX_TICK / 2);
-        sellAndRebuyWithShortfall(first.market, 0.5e18);
-        assertEq(adapter.shortfallAllowance(), 0);
-    }
+    function testBuyEventNetCreditDoesNotIncludeNestedWithdrawal() public {
+        Offer memory initial = buy(30 days, 100e18);
+        bytes32 marketId = _marketId(initial.market);
+        uint256 preBuyNetCredit = adapter.marketData(marketId).netCredit;
+        deal(address(loanToken), address(this), 75e18);
+        SafeERC20Lib.safeApprove(address(loanToken), address(midnight), 75e18);
+        midnight.repay(initial.market, 75e18, taker, address(0), "");
+        NestedWithdrawAdapter fundingAdapter = new NestedWithdrawAdapter(parentVault, adapter, initial.market, 75e18);
+        deal(address(loanToken), address(fundingAdapter), 50e18);
+        parentVault.allocate(address(fundingAdapter), hex"", 50e18);
 
-    function testShortfallProfitsDoNotRefillAllowance() public {
-        Offer memory offer = buy(30 days, 100e18, MAX_TICK / 2);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(12 hours);
-        deal(address(loanToken), taker, 1e18);
-        sellUnits(offer.market, 1e18, MAX_TICK);
-        assertEq(adapter.shortfallAllowance(), 0.5e18);
-    }
-
-    function testFullSaleUsesGrowthBeforeClearingMarketData() public {
-        setShortfallParams(1e18, 0);
-        Offer memory offer = buy(30 days, 100e18, MAX_TICK / 2);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(1 days);
-        deal(address(loanToken), taker, 100e18);
-        uint256 expectedShortfall = adapter.realAssets() - 100e18;
-        assertGt(adapter.marketData(_marketId(offer.market)).growth, 0);
-
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.Sell(
-            _marketId(offer.market), 100e18, 0, expectedShortfall, 200e18 - expectedShortfall
-        );
-        sellUnits(offer.market, 200e18, MAX_TICK / 2);
-
-        assertEq(adapter.shortfallAllowance(), 200e18 - expectedShortfall);
-        assertEq(adapter.marketIdsLength(), 0);
-        assertEq(abi.encode(adapter.marketData(_marketId(offer.market))), abi.encode(MarketData(0, 0, 0, 0)));
-    }
-
-    function testShortfallUsesAmortizedValue() public {
-        Offer memory offer = buy(30 days, 100e18, MAX_TICK / 2);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(1 days);
-        deal(address(loanToken), taker, 1e18);
-        uint256 growth = uint64(uint256(100e18).mulDivDown(1e18, 30 days) / 200e18);
-        uint256 discountFactor = 1e18 - growth * (offer.market.maturity - vm.getBlockTimestamp());
-        uint256 saleShortfall = (uint256(200e18).mulDivDown(discountFactor, 1e18)
-                - uint256(198e18).mulDivDown(discountFactor, 1e18))
-        .zeroFloorSub(1e18);
-        uint256 assetsBefore = adapter.realAssets();
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.Sell(_marketId(offer.market), 1e18, 198e18, saleShortfall, 1e18 - saleShortfall);
-        sellUnits(offer.market, 2e18, MAX_TICK / 2);
-        assertEq(saleShortfall, (assetsBefore - adapter.realAssets()).zeroFloorSub(1e18), "book value decrease");
-        assertEq(adapter.shortfallAllowance(), 1e18 - saleShortfall);
-    }
-
-    function testShortfallEqualsBookValueDecrease(uint256 elapsed, uint256 sold, uint256 sellPrice) public {
-        Offer memory offer = buy(30 days, 100e18, discountTick);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(bound(elapsed, 1 days, 30 days - 1));
-        bytes32 marketId = _marketId(offer.market);
-        sold = bound(
-            sold, 1, uint256(adapter.marketData(marketId).netCredit).mulDivDown(adapter.maxShortfallRatio(), 1e18)
-        );
-        uint256 tick = TickLib.priceToTick(bound(sellPrice, 0.5e18, 1e18), DEFAULT_TICK_SPACING);
-        deal(address(loanToken), taker, 100e18);
-
-        // Refill the allowance at this timestamp so the sale's only allowance change is its shortfall.
-        adapter.withdrawToVault(offer.market, 0);
-        uint256 allowanceBefore = adapter.shortfallAllowance();
-        uint256 assetsBefore = adapter.realAssets();
-        uint256 balanceBefore = loanToken.balanceOf(address(parentVault));
-
-        sellUnits(offer.market, sold, tick);
-
-        uint256 proceeds = loanToken.balanceOf(address(parentVault)) - balanceBefore;
-        uint256 bookShortfall = (assetsBefore - adapter.realAssets()).zeroFloorSub(proceeds);
-        assertEq(allowanceBefore - adapter.shortfallAllowance(), bookShortfall, "charged the book value decrease");
-    }
-
-    function testShortfallRefillUsesNetCredit() public {
-        midnight.setDefaultContinuousFee(address(loanToken), MAX_CONTINUOUS_FEE);
-        Offer memory offer = buy(30 days, 100e18, discountTick);
-        bytes32 marketId = _marketId(offer.market);
-        uint256 credit = adapter.marketData(marketId).netCredit;
-        assertLt(credit, midnight.credit(marketId, address(adapter)));
-
-        skip(12 hours);
-        adapter.withdrawToVault(offer.market, 0);
-        assertEq(adapter.marketData(marketId).netCredit, credit, "continuous fee accrual preserves net credit");
-        assertEq(adapter.shortfallAllowance(), credit.mulDivDown(adapter.maxShortfallRatio(), 1e18) / 2);
-    }
-
-    function testShortfallDailyBound(uint256 seed) public {
-        Offer memory offer = buy(30 days, 100e18);
-        setMaxSellRate(offer.market, type(uint256).max);
-        skip(1 days);
-        uint256 start = vm.getBlockTimestamp();
-        uint256 totalShortfall;
-        for (uint256 i; i < 7; i++) {
-            if (i > 0) {
-                seed = uint256(keccak256(abi.encode(seed, i)));
-                skip(seed % (4 hours + 1));
-            }
-            adapter.withdrawToVault(offer.market, 0);
-            uint256 saleShortfall = adapter.shortfallAllowance();
-            if (saleShortfall > 0) {
-                sellAndRebuyWithShortfall(offer.market, saleShortfall);
-                buyAdditionalCredit(offer.market, saleShortfall);
-                totalShortfall += saleShortfall;
-            }
-            assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 100e18);
-            assertEq(adapter.shortfallAllowance(), 0);
-            assertLe(totalShortfall, 0.5e18 + uint256(0.5e18) * (vm.getBlockTimestamp() - start) / 1 days);
-        }
-        assertLe(totalShortfall, 1e18);
-    }
-
-    function testShortfallOperationEvents() public {
-        Offer memory offer = makeBuyOffer(30 days, 100e18, MAX_TICK);
+        Offer memory offer = makeBuyOffer(30 days, 50e18, MAX_TICK);
+        offer.market = initial.market;
+        offer.group = bytes32(vm.randomUint());
+        offer.callbackData = abi.encode(address(fundingAdapter), bytes(""));
         midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
         midnight.supplyCollateral(offer.market, 1, offer.maxUnits, taker);
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.Buy(_marketId(offer.market), 100e18, 100e18, 100e18, 0);
+
+        vm.recordLogs();
         take(offer);
-        setMaxSellRate(offer.market, type(uint256).max);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        bool foundBuy;
+        for (uint256 i; i < logs.length; i++) {
+            if (logs[i].emitter == address(adapter) && logs[i].topics[0] == IMidnightAdapterBase.Buy.selector) {
+                (,, uint256 newNetCredit,) = abi.decode(logs[i].data, (uint256, uint256, uint256, uint256));
+                assertGe(newNetCredit, preBuyNetCredit);
+                foundBuy = true;
+                break;
+            }
+        }
+        assertTrue(foundBuy, "Buy event not found");
+    }
 
-        skip(12 hours);
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.WithdrawToVault(_marketId(offer.market), 0, 100e18, 0.25e18);
-        adapter.withdrawToVault(offer.market, 0);
+    /* STORAGE */
 
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.Sell(_marketId(offer.market), 90e18, 10e18, 0, 0.25e18);
-        sellUnits(offer.market, 90e18, MAX_TICK);
+    function testStoragePacking() public {
+        setUpMaxTtm(type(uint128).max);
+        setMinNetBuyRate(type(uint128).max);
+        setMaxNetSellRate(type(uint128).max);
+        setShortfallAllowance(type(uint128).max);
 
-        vm.expectEmit(address(adapter));
-        emit IMidnightAdapterBase.Sell(_marketId(offer.market), 0.01e18, 9.98e18, 0.01e18, 0.04e18);
-        sellUnits(offer.market, 0.02e18, MAX_TICK / 2);
-        assertEq(adapter.shortfallAllowance(), 0.04e18);
+        vm.record();
+        assertEq(adapter.maxTtm(), type(uint128).max);
+        assertEq(adapter.minNetBuyRate(), type(uint128).max);
+        assertEq(adapter.maxNetSellRate(), type(uint128).max);
+        assertEq(adapter.shortfallAllowance(), type(uint128).max);
+        (bytes32[] memory reads,) = vm.accesses(address(adapter));
+        assertEq(reads.length, 4);
+        assertEq(reads[0], reads[1], "maxTtm and minNetBuyRate share one slot");
+        assertEq(reads[2], reads[3], "maxNetSellRate and shortfallAllowance share one slot");
+    }
+
+    function testMarketDataPacking(bool forceSellable, bool forceRemoved) public {
+        Offer memory offer = buy(30 days, 1e18);
+        bytes32 marketId = _marketId(offer.market);
+        if (forceSellable) setForceSellable(marketId);
+        setMinForceSellPrice(marketId, type(uint256).max);
+        if (forceRemoved) forceRemove(marketId);
+
+        vm.record();
+        MarketData memory data = adapter.marketData(marketId);
+        assertEq(data.netCredit, forceRemoved ? 0 : 1e18, "netCredit");
+        (bytes32[] memory reads,) = vm.accesses(address(adapter));
+        assertEq(reads.length, 2, "two cache slots");
+        uint256 packed = uint256(vm.load(address(adapter), reads[0]));
+        assertEq(uint128(packed), data.netCredit, "packed net credit");
+        assertEq(uint64(packed >> 128), data.netRate, "packed net rate");
+        assertEq(uint8(packed >> 240), forceSellable ? 1 : 0, "force sellable shares first slot");
+        assertEq(uint8(packed >> 248), forceRemoved ? 1 : 0, "force removed shares first slot");
+        assertEq(uint256(vm.load(address(adapter), reads[1])), type(uint256).max, "full-width minimum price");
+    }
+
+    function testRealAssetsReadsOneMarketDataSlotPerMarket() public {
+        uint256 marketCount = 4;
+        for (uint256 i; i < marketCount; i++) {
+            buy(1 days + i, 1e18);
+        }
+
+        vm.record();
+        adapter.realAssets();
+        (bytes32[] memory reads,) = vm.accesses(address(adapter));
+        bytes32 marketIdsLengthSlot = bytes32(uint256(5));
+        uint256 marketIdsDataSlot = uint256(keccak256(abi.encode(uint256(5))));
+        uint256 marketDataReads;
+        for (uint256 i; i < reads.length; i++) {
+            if (reads[i] == marketIdsLengthSlot) continue;
+            bool isMarketId;
+            for (uint256 j; j < marketCount; j++) {
+                if (reads[i] == bytes32(marketIdsDataSlot + j)) {
+                    isMarketId = true;
+                    break;
+                }
+            }
+            if (!isMarketId) marketDataReads++;
+        }
+        assertEq(marketDataReads, marketCount, "one MarketData slot per market");
     }
 
     /* HELPERS */
 
-    function sellAndRebuyWithShortfall(Market memory market, uint256 shortfall) internal {
-        sellUnits(market, 2 * shortfall, MAX_TICK / 2);
-        Offer memory rebuy = makeBuyOffer(market.maturity - block.timestamp, shortfall, MAX_TICK);
-        rebuy.market = market;
-        rebuy.group = bytes32(vm.randomUint());
-        take(rebuy);
+    function assertNestedSaleCapacity(Market memory outer, Market memory inner, Market memory absorber)
+        internal
+        view
+        returns (uint256 outerSold)
+    {
+        MarketData memory outerData = adapter.marketData(_marketId(outer));
+        MarketData memory innerData = adapter.marketData(_marketId(inner));
+        MarketData memory absorberData = adapter.marketData(_marketId(absorber));
+        outerSold = uint256(outerData.netCredit) / 10;
+        uint256 outerTtm = outerData.maturity - block.timestamp;
+        uint256 innerTtm = innerData.maturity - block.timestamp;
+        uint256 absorberTtm = absorberData.maturity - block.timestamp;
+        uint256 innerTick = TickLib.priceToTick(0.4e18, DEFAULT_TICK_SPACING);
+        uint256 innerLoss = uint256(innerData.netCredit).mulDivDown(WAD, WAD + innerData.netRate * innerTtm)
+            - uint256(innerData.netCredit).mulDivUp(TickLib.tickToPrice(innerTick), WAD);
+        uint256 remainingOuter = uint256(outerData.netCredit) - outerSold;
+        uint256 outerAmortizedValue = remainingOuter.mulDivDown(WAD, WAD + outerData.netRate * outerTtm);
+        uint256 outerCapacity = remainingOuter.zeroFloorSub(outerAmortizedValue);
+        uint256 absorberAmortizedValue =
+            uint256(absorberData.netCredit).mulDivDown(WAD, WAD + absorberData.netRate * absorberTtm);
+        uint256 absorberCapacity = uint256(absorberData.netCredit).zeroFloorSub(absorberAmortizedValue);
+        assertEq(adapter.marketIds(0), _marketId(outer), "outer market is first");
+        assertGt(innerLoss, 0, "nested sale has a shortfall");
+        assertLt(innerLoss, outerCapacity, "outer market could absorb the inner loss");
+        assertLt(innerLoss, absorberCapacity, "third market can absorb the inner loss");
+    }
+
+    function pushNestedSell(SaleCallback callback, Market memory market, bytes4 expectedRevert) internal {
+        uint256 tick = TickLib.priceToTick(0.4e18, DEFAULT_TICK_SPACING);
+        Offer memory sellOffer = makeSellOffer(market, adapter.marketData(_marketId(market)).netCredit, tick);
+        callback.push(
+            address(midnight),
+            abi.encodeCall(
+                IMidnight.take,
+                (
+                    sellOffer,
+                    ratify([sellOffer], signerAllocator),
+                    sellOffer.maxUnits,
+                    address(callback),
+                    address(0),
+                    address(0),
+                    ""
+                )
+            ),
+            expectedRevert
+        );
+    }
+
+    function buyShortfallMarkets() internal returns (Offer memory offerA, Offer memory offerB) {
+        offerA = buy(30 days, 100e18, MAX_TICK / 2);
+        offerB = buy(60 days, 100e18, MAX_TICK / 2);
+        deal(address(loanToken), taker, 1_000e18);
+        skip(1 days);
+        withdrawToVault(offerA.market, 0);
+        withdrawToVault(offerB.market, 0);
+    }
+
+    function setUpEnterGateRealVault(bool configureGateFactory)
+        internal
+        returns (IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate)
+    {
+        setUpRealVault();
+        gate = IWhitelistEnterSubGate(
+            deployCode(
+                "WhitelistEnterSubGate.sol:WhitelistEnterSubGate:default",
+                abi.encode(address(this), address(this), false, false)
+            )
+        );
+        gate.setIsWhitelister(true, address(this), true);
+        gate.setIsWhitelister(false, address(this), true);
+        gateFactory = new IKRCompatibleEnterGateFactory();
+        factory = new MidnightAdapterFactory(address(midnight));
+        adapter = IMidnightAdapter(
+            factory.createMidnightAdapter(
+                address(realVault), allDurations, configureGateFactory ? address(gateFactory) : address(0), bytes32(0)
+            )
+        );
+        disableDurationCaps(adapter);
+        setUpMaxTtm(type(uint32).max);
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.addAdapter, (address(adapter))));
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.setIsAllocator, (address(adapter), true)));
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.setForceDeallocatePenalty, (address(adapter), 0.02e18)));
+        addSubRatifier(adapter, address(priceRatifier));
+        bytes memory idData = abi.encode("this", address(adapter));
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.increaseAbsoluteCap, (idData, type(uint128).max)));
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.increaseRelativeCap, (idData, 1e18)));
+        storedOffer.maker = address(adapter);
+        storedOffer.ratifier = address(adapter);
+        storedOffer.callback = address(adapter);
+    }
+
+    function createIKRCompatibleEnterGate(IKRCompatibleEnterGateFactory gateFactory, IWhitelistEnterSubGate gate)
+        internal
+        returns (address)
+    {
+        address wrapper = gateFactory.createIKRCompatibleEnterGate(
+            address(gate), true, bytes32(uint256(vm.getNonce(address(gateFactory))))
+        );
+        vm.prank(IKRCompatibleEnterGate(wrapper).roleSetter());
+        IKRCompatibleEnterGate(wrapper).addAdmitterFactory(address(factory));
+        gate.setIsWhitelisted(true, address(adapter), true);
+        gate.setIsWhitelisted(false, taker, true);
+        gate.setIsWhitelisted(false, makeAddr("externalSeller"), true);
+        return wrapper;
+    }
+
+    function makeEnterGateBuyOffer(address gate, bool adapterIsMaker) internal returns (Offer memory offer) {
+        offer = makeBuyOffer(7 days, 1e18, MAX_TICK);
+        offer.market.enterGate = gate;
+        increaseFamilyCap(realVault, offer.market);
+        if (adapterIsMaker) {
+            midnight.supplyCollateral(offer.market, 0, 0.5e18, taker);
+            midnight.supplyCollateral(offer.market, 1, 0.5e18, taker);
+        } else {
+            offer = makeExternalOffer(offer.market, false, 1e18, MAX_TICK);
+        }
+    }
+
+    function takeEnterGateOffer(Offer memory offer, bool adapterIsMaker) internal {
+        if (adapterIsMaker) {
+            take(offer);
+        } else {
+            vm.prank(signerAllocator);
+            adapter.take(offer, "", offer.maxUnits, abi.encode(address(0), hex""));
+        }
+    }
+
+    function setUpReceiveSharesGate(address account) internal returns (IWhitelistReceiveSharesGate gate) {
+        gate = IWhitelistReceiveSharesGate(
+            deployCode("WhitelistReceiveSharesGate.sol:WhitelistReceiveSharesGate", abi.encode(address(this)))
+        );
+        gate.setIsWhitelister(address(this), true);
+        gate.setIsWhitelisted(account, true);
+        submitAndCall(realVault, abi.encodeCall(IVaultV2.setReceiveSharesGate, (address(gate))));
+    }
+
+    /// @dev Buys exactly `units` of net credit at discountTick, so the market has interest to accrue.
+    function buyAtDiscount(uint256 duration, uint256 units) internal returns (Offer memory offer) {
+        offer = makeBuyOffer(duration, 0, discountTick);
+        offer.maxUnits = uint128(units);
+        midnight.supplyCollateral(offer.market, 0, units, taker);
+        midnight.supplyCollateral(offer.market, 1, units, taker);
+        take(offer);
+    }
+
+    /// @dev Sells an even number of units at half price so that the shortfall is exactly `shortfall`.
+    function sellWithShortfall(Market memory market, uint256 shortfall) external {
+        MarketData memory data = adapter.marketData(_marketId(market));
+        uint256 unitValue = 1e36 / (1e18 + data.netRate * (market.maturity - block.timestamp));
+        sellUnits(market, 2 * shortfall.mulDivDown(1e18, 2 * (unitValue - 0.5e18)), MAX_TICK / 2);
     }
 
     function buyAdditionalCredit(Market memory market, uint256 assets) internal {
@@ -4493,7 +6113,7 @@ contract MidnightAdapterTest is Test {
     }
 
     function durationIdData(IMidnightAdapter target, uint256 duration) internal pure returns (bytes memory) {
-        return abi.encode("duration", address(target), duration);
+        return abi.encode("this/duration", address(target), duration);
     }
 
     function disableDurationCaps(IMidnightAdapter target) internal {
@@ -4531,21 +6151,26 @@ contract MidnightAdapterTest is Test {
     }
 
     function setUpMaxTtm(uint256 maxTtm) internal {
-        vm.prank(curator);
-        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setMaxTtm, (maxTtm)));
-        adapter.setMaxTtm(maxTtm);
+        if (maxTtm < adapter.maxTtm()) {
+            vm.prank(curator);
+            adapter.decreaseMaxTtm(maxTtm);
+        } else {
+            vm.prank(curator);
+            adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseMaxTtm, (maxTtm)));
+            adapter.increaseMaxTtm(maxTtm);
+        }
     }
 
     function makeBuyOffer(uint256 duration, uint256 assets, uint256 tick) internal view returns (Offer memory offer) {
         offer = storedOffer;
-        offer.market.maturity = block.timestamp + duration;
+        offer.market.maturity = vm.getBlockTimestamp() + duration;
         offer.buy = true;
         offer.tick = tick;
         offer.group = bytes32(duration);
         offer.maxUnits = uint128(assets * 1e18 / TickLib.tickToPrice(tick));
-        offer.expiry = block.timestamp;
+        offer.expiry = vm.getBlockTimestamp();
         offer.callback = address(adapter);
-        offer.callbackData = hex"";
+        offer.callbackData = abi.encode(address(0), bytes(""));
     }
 
     function setSkimRecipient(address newSkimRecipient) internal {
@@ -4554,23 +6179,6 @@ contract MidnightAdapterTest is Test {
         vm.expectEmit(true, false, false, false, address(adapter));
         emit IMidnightAdapterBase.SetSkimRecipient(newSkimRecipient);
         adapter.setSkimRecipient(newSkimRecipient);
-    }
-
-    function setShortfallParams(uint256 ratio, uint256 period) internal {
-        setMaxShortfallRatio(ratio);
-        setShortfallRefillPeriod(period);
-    }
-
-    function setMaxShortfallRatio(uint256 ratio) internal {
-        vm.prank(curator);
-        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setMaxShortfallRatio, (ratio)));
-        adapter.setMaxShortfallRatio(ratio);
-    }
-
-    function setShortfallRefillPeriod(uint256 period) internal {
-        vm.prank(curator);
-        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setShortfallRefillPeriod, (period)));
-        adapter.setShortfallRefillPeriod(period);
     }
 
     function submitTimelock(bytes4 selector, uint256 duration) internal {
@@ -4584,15 +6192,63 @@ contract MidnightAdapterTest is Test {
         _adapter.setIsSubRatifier(subRatifier, true);
     }
 
-    function setMaxSellRate(Market memory market, uint256 newMaxSellRate) internal {
-        bytes32 collateralParamsHash = keccak256(abi.encode(market.collateralParams));
-        vm.prank(curator);
-        adapter.setMaxSellRate(collateralParamsHash, newMaxSellRate);
+    function setShortfallAllowance(uint256 newShortfallAllowance) internal {
+        uint256 oldShortfallAllowance = adapter.shortfallAllowance();
+        if (newShortfallAllowance >= oldShortfallAllowance) {
+            uint256 allowanceIncrease = newShortfallAllowance - oldShortfallAllowance;
+            vm.prank(curator);
+            adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseShortfallAllowance, (allowanceIncrease)));
+            adapter.increaseShortfallAllowance(allowanceIncrease);
+        } else {
+            vm.prank(curator);
+            adapter.decreaseShortfallAllowance(oldShortfallAllowance - newShortfallAllowance);
+        }
     }
 
-    function setMinBuyRate(uint256 newMinBuyRate) internal {
+    function setForceSellable(bytes32 marketId) internal {
         vm.prank(curator);
-        adapter.setMinBuyRate(newMinBuyRate);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.setForceSellable, (marketId)));
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.SetForceSellable(marketId);
+        adapter.setForceSellable(marketId);
+    }
+
+    function unsetForceSellable(bytes32 marketId) internal {
+        vm.prank(curator);
+        adapter.unsetForceSellable(marketId);
+    }
+
+    function forceRemove(bytes32 marketId) internal {
+        vm.prank(curator);
+        adapter.submit(abi.encodeCall(IMidnightAdapterBase.forceRemove, (marketId)));
+        adapter.forceRemove(marketId);
+    }
+
+    function setMinNetBuyRate(uint256 newMinNetBuyRate) internal {
+        if (newMinNetBuyRate <= adapter.minNetBuyRate()) {
+            vm.prank(curator);
+            adapter.submit(abi.encodeCall(IMidnightAdapterBase.decreaseMinNetBuyRate, (newMinNetBuyRate)));
+            adapter.decreaseMinNetBuyRate(newMinNetBuyRate);
+        } else {
+            vm.prank(curator);
+            adapter.increaseMinNetBuyRate(newMinNetBuyRate);
+        }
+    }
+
+    function setMaxNetSellRate(uint256 newMaxNetSellRate) internal {
+        if (newMaxNetSellRate >= adapter.maxNetSellRate()) {
+            vm.prank(curator);
+            adapter.submit(abi.encodeCall(IMidnightAdapterBase.increaseMaxNetSellRate, (newMaxNetSellRate)));
+            adapter.increaseMaxNetSellRate(newMaxNetSellRate);
+        } else {
+            vm.prank(curator);
+            adapter.decreaseMaxNetSellRate(newMaxNetSellRate);
+        }
+    }
+
+    function setMinForceSellPrice(bytes32 marketId, uint256 newMinForceSellPrice) internal {
+        vm.prank(curator);
+        adapter.setMinForceSellPrice(marketId, newMinForceSellPrice);
     }
 
     function take(Offer memory offer) internal {
@@ -4637,7 +6293,7 @@ contract MidnightAdapterTest is Test {
         offer.reduceOnly = true;
         offer.tick = tick;
         offer.maxUnits = uint128(units);
-        offer.expiry = block.timestamp;
+        offer.expiry = vm.getBlockTimestamp();
         offer.maker = address(adapter);
         offer.callback = address(adapter);
         offer.ratifier = address(adapter);
@@ -4656,41 +6312,6 @@ contract MidnightAdapterTest is Test {
     function sellUnits(Market memory market, uint256 units, uint256 tick) internal {
         Offer memory offer = makeSellOffer(market, units, tick);
         this.takeWithAccrual(offer, "", taker, address(0));
-    }
-
-    function makeForceDeallocateOffer(Market memory market, uint256 assets)
-        internal
-        returns (Offer memory offer, bytes32 root_)
-    {
-        return makeForceDeallocateOffer(market, assets, MAX_TICK);
-    }
-
-    function makeForceDeallocateOffer(Market memory market, uint256 assets, uint256 tick)
-        internal
-        returns (Offer memory offer, bytes32 root_)
-    {
-        address buyer = makeAddr("buyer");
-        SetterRatifier approvalRatifier = new SetterRatifier(address(midnight));
-
-        offer = storedOffer;
-        offer.market = market;
-        offer.buy = true;
-        offer.maker = buyer;
-        offer.tick = tick;
-        offer.maxUnits = uint128(assets);
-        offer.expiry = block.timestamp;
-        offer.callback = address(0);
-        offer.callbackData = hex"";
-        offer.ratifier = address(approvalRatifier);
-        offer.group = bytes32(vm.randomUint());
-        root_ = HashLib.hashOffer(offer);
-
-        deal(address(loanToken), buyer, offer.maxUnits);
-        vm.startPrank(buyer);
-        loanToken.approve(address(midnight), type(uint256).max);
-        midnight.setIsAuthorized(address(approvalRatifier), true, buyer);
-        approvalRatifier.setIsRootRatified(buyer, root_, true);
-        vm.stopPrank();
     }
 
     /// @dev Builds an external offer at `tick`, ratified by this contract. Buy offers get a funded maker, sell offers get a collateralized one.
@@ -4717,7 +6338,7 @@ contract MidnightAdapterTest is Test {
         if (isBuy) {
             deal(address(loanToken), maker, assets);
             vm.prank(maker);
-            loanToken.approve(address(midnight), type(uint256).max);
+            SafeERC20Lib.safeApprove(address(loanToken), address(midnight), type(uint256).max);
         } else {
             midnight.supplyCollateral(market, 0, assets / 2, maker);
             midnight.supplyCollateral(market, 1, assets / 2, maker);
@@ -4729,21 +6350,26 @@ contract MidnightAdapterTest is Test {
         return CALLBACK_SUCCESS;
     }
 
+    function withdrawToVault(Market memory market, uint256 assets) internal {
+        IVaultV2 vault = address(realVault) != address(0) ? realVault : IVaultV2(address(parentVault));
+        vm.prank(signerAllocator);
+        vault.deallocate(address(adapter), abi.encode(market), assets);
+    }
+
     function forceDeallocate(Market memory market, uint256 assets) internal {
-        (Offer memory offer, bytes32 root_) = makeForceDeallocateOffer(market, assets);
-        bytes memory data = abi.encode(offer, abi.encode(root_, 0, proof([offer])));
-        loanToken.approve(address(adapter), assets);
-        parentVault.forceDeallocate(address(adapter), data, assets, address(this));
+        parentVault.forceDeallocate(address(adapter), abi.encode(market, address(this)), assets, address(this));
     }
 
     function setUpRealVault() internal {
-        realVault = IVaultV2(deployCode("VaultV2.sol:VaultV2", abi.encode(owner, address(loanToken))));
+        realVault = IVaultV2(deployCode("out/VaultV2.sol/VaultV2.json", abi.encode(owner, address(loanToken))));
         vm.prank(owner);
         realVault.setCurator(curator);
-        adapter = IMidnightAdapter(factory.createMidnightAdapter(address(realVault)));
-        setShortfallParams(0.005e18, 1 days);
+        adapter =
+            IMidnightAdapter(factory.createMidnightAdapter(address(realVault), allDurations, address(0), bytes32(0)));
         disableDurationCaps(adapter);
         setUpMaxTtm(type(uint32).max);
+        setMaxNetSellRate(type(uint64).max);
+        setShortfallAllowance(type(uint128).max);
 
         submitAndCall(realVault, abi.encodeCall(IVaultV2.addAdapter, (address(adapter))));
         submitAndCall(realVault, abi.encodeCall(IVaultV2.setIsAllocator, (address(adapter), true)));
@@ -4757,23 +6383,39 @@ contract MidnightAdapterTest is Test {
         vm.prank(signerAllocator);
         realVault.setMaxRate(1e18 / uint256(365 days));
 
-        bytes[] memory idDatas = new bytes[](8);
+        bytes[] memory idDatas = new bytes[](4);
         idDatas[0] = abi.encode("this", address(adapter));
         idDatas[1] = abi.encode("collateralToken", storedCollaterals[0].token);
-        idDatas[2] = abi.encode("collateralParams", storedCollaterals[0]);
-        idDatas[3] = abi.encode("collateralToken", storedCollaterals[1].token);
-        idDatas[4] = abi.encode("collateralParams", storedCollaterals[1]);
-        idDatas[5] = abi.encode("enterGate", address(0));
-        idDatas[6] = abi.encode("liquidatorGate", address(0));
-        idDatas[7] = abi.encode("rcfThreshold", uint256(0));
+        idDatas[2] = abi.encode("collateralToken", storedCollaterals[1].token);
+        idDatas[3] = familyIdData(storedOffer.market);
         for (uint256 i = 0; i < idDatas.length; i++) {
             submitAndCall(realVault, abi.encodeCall(IVaultV2.increaseAbsoluteCap, (idDatas[i], type(uint128).max)));
             submitAndCall(realVault, abi.encodeCall(IVaultV2.increaseRelativeCap, (idDatas[i], 1e18)));
         }
 
         deal(address(loanToken), address(this), 10e18);
-        loanToken.approve(address(realVault), type(uint256).max);
+        SafeERC20Lib.safeApprove(address(loanToken), address(realVault), type(uint256).max);
         realVault.deposit(10e18, address(this));
+        midnight.setIsAuthorized(address(adapter), true, address(this));
+        SafeERC20Lib.safeApprove(address(loanToken), address(adapter), type(uint256).max);
+    }
+
+    function familyIdData(Market memory market) internal pure returns (bytes memory) {
+        return abi.encode(
+            "collateralParams/rcfThreshold/liquidatorGate/enterGate",
+            market.collateralParams,
+            market.rcfThreshold,
+            market.liquidatorGate,
+            market.enterGate
+        );
+    }
+
+    function increaseFamilyCap(IVaultV2 vault, Market memory market) internal {
+        bytes memory idData = familyIdData(market);
+        if (vault.absoluteCap(keccak256(idData)) != 0) return;
+
+        submitAndCall(vault, abi.encodeCall(IVaultV2.increaseAbsoluteCap, (idData, type(uint128).max)));
+        submitAndCall(vault, abi.encodeCall(IVaultV2.increaseRelativeCap, (idData, 1e18)));
     }
 
     function buyOnRealVault(uint256 duration, uint256 assets) internal returns (Offer memory offer) {
@@ -4787,10 +6429,7 @@ contract MidnightAdapterTest is Test {
     }
 
     function forceDeallocateOnRealVault(Market memory market, uint256 assets) internal returns (uint256) {
-        (Offer memory offer, bytes32 root_) = makeForceDeallocateOffer(market, assets);
-        bytes memory data = abi.encode(offer, abi.encode(root_, 0, proof([offer])));
-        loanToken.approve(address(adapter), assets);
-        return realVault.forceDeallocate(address(adapter), data, assets, address(this));
+        return realVault.forceDeallocate(address(adapter), abi.encode(market, address(this)), assets, address(this));
     }
 
     function submitAndCall(IVaultV2 vault, bytes memory call_) internal {
@@ -4812,20 +6451,21 @@ contract MidnightAdapterTest is Test {
             .checked_write(credit);
     }
 
-    function assertCurrentNetCredit(Market memory market, uint256 growth) internal view {
+    function assertCurrentNetCredit(Market memory market, uint256 rate) internal view {
         bytes32 marketId = _marketId(market);
         (uint128 credit, uint128 pendingFee,) = midnight.updatePositionView(market, marketId, address(adapter));
         uint256 netCredit = credit - pendingFee;
-        uint256 timeToMaturity = market.maturity.zeroFloorSub(block.timestamp);
+        uint256 timeToMaturity = market.maturity.zeroFloorSub(vm.getBlockTimestamp());
         assertEq(
             adapter.realAssets(),
-            netCredit - netCredit.mulDivUp(growth * timeToMaturity, 1e18),
-            "real maturity still determines growth"
+            netCredit.mulDivDown(1e18, 1e18 + rate * timeToMaturity),
+            "real maturity still determines the rate"
         );
     }
 
     function assertMarketIndex(bytes32 marketId, uint256 expected) internal view {
         assertEq(adapter.marketIds(expected), marketId, "market at expected index");
+        assertEq(adapter.marketData(marketId).index, expected, "backpointer");
     }
 
     function checkMarkets(bytes32[] memory expected) internal view {
@@ -4905,7 +6545,7 @@ contract MidnightAdapterTest is Test {
         returns (bytes memory)
     {
         vm.prank(signer);
-        priceRatifier.setIsRootRatified(address(adapter), _root, true);
+        priceRatifier.setIsRootRatified(address(adapter), _root, true, signer);
         return abi.encode(address(priceRatifier), abi.encode(_root, leafIndex, _proof, address(0)));
     }
 
@@ -4930,16 +6570,16 @@ contract MidnightAdapterTest is Test {
         midnight.take(offer, data, offer.maxUnits, taker, offer.buy ? taker : address(0), address(0), "");
     }
 
-    function newCallback() internal returns (EagerLossCallback callback) {
-        callback = new EagerLossCallback(address(midnight), address(loanToken), address(realVault));
+    function newCallback() internal returns (SaleCallback callback) {
+        callback = new SaleCallback(address(midnight), address(loanToken), address(realVault));
         deal(address(loanToken), address(callback), 100e18);
     }
 
-    function callbackSale(Offer memory offer, EagerLossCallback callback) internal {
+    function callbackSale(Offer memory offer, SaleCallback callback) internal {
         this.ratifyAndCallbackSale(offer, callback);
     }
 
-    function ratifyAndCallbackSale(Offer memory offer, EagerLossCallback callback) external {
+    function ratifyAndCallbackSale(Offer memory offer, SaleCallback callback) external {
         midnight.take(
             offer,
             ratify([offer], signerAllocator),
@@ -4951,7 +6591,7 @@ contract MidnightAdapterTest is Test {
         );
     }
 
-    function accruedCallbackSale(Offer memory offer, EagerLossCallback callback) external {
+    function accruedCallbackSale(Offer memory offer, SaleCallback callback) external {
         realVault.accrueInterest();
         callbackSale(offer, callback);
     }
@@ -4966,21 +6606,10 @@ contract MidnightAdapterTest is Test {
         return loanToken.balanceOf(address(realVault)) + adapter.realAssets();
     }
 
-    function testEagerLossDeploymentSize() public view {
-        assertLe(address(adapter).code.length, 24576, "adapter runtime size");
-        assertLe(address(factory).code.length, 24576, "factory runtime size");
-    }
+    /* BACKING ACROSS SALES AND BUYS IN ONE TRANSACTION */
 
     /// forge-config: default.isolate = true
-    function testEagerLossDirectInitialBuy() public {
-        freshPosition(MAX_TICK);
-        assertEq(realVault._totalAssets(), 10e18);
-        assertEq(backing(), 10e18);
-        assertEq(adapter.realAssets(), 8e18);
-    }
-
-    /// forge-config: default.isolate = true
-    function testEagerLossDirectParSale() public {
+    function testBackingDirectParSale() public {
         Offer memory initial = freshPosition(MAX_TICK);
         assertEq(realVault.firstTotalAssets(), 0);
         directTake(makeSellOffer(initial.market, 4e18, MAX_TICK));
@@ -4989,19 +6618,25 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossDirectSaleAfterDefault() public {
+    function testBackingDirectSaleAfterDefault() public {
         Offer memory initial = freshPosition(MAX_TICK);
+        bytes32 marketId = _marketId(initial.market);
         this.realizeDefault(initial.market, ORACLE_PRICE_SCALE / 2);
+        assertGt(midnight.lossFactor(marketId), 0, "bad debt");
         uint256 expected = realVault.totalAssets();
         assertApproxEqAbs(expected, 6e18, 1);
         directTake(makeSellOffer(initial.market, 2e18, MAX_TICK));
         assertEq(realVault._totalAssets(), 10e18);
         assertEq(realVault.totalAssets(), expected);
         assertEq(backing(), expected);
+        MarketData memory marketData = adapter.marketData(marketId);
+        uint256 ttm = uint256(marketData.maturity).zeroFloorSub(block.timestamp);
+        uint256 expectedRealAssets = uint256(marketData.netCredit).mulDivDown(1e18, 1e18 + marketData.netRate * ttm);
+        assertEq(adapter.realAssets(), expectedRealAssets, "discounted stored netCredit");
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossDirectBuyAfterDefault() public {
+    function testBackingDirectBuyAfterDefault() public {
         Offer memory initial = freshPosition(MAX_TICK);
         this.realizeDefault(initial.market, ORACLE_PRICE_SCALE / 2);
         uint256 expected = realVault.totalAssets();
@@ -5014,41 +6649,31 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossUncoveredSaleReverts() public {
+    function testBackingUncoveredSaleAfterDefaultReverts() public {
         Offer memory initial = freshPosition(MAX_TICK);
-        setMaxSellRate(initial.market, 1);
-        Offer memory offer = makeSellOffer(initial.market, 4e18, MAX_TICK / 2);
-        vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
-        directTake(offer);
-    }
-
-    /// forge-config: default.isolate = true
-    function testEagerLossUncoveredSaleAfterDefaultReverts() public {
-        Offer memory initial = freshPosition(MAX_TICK);
-        setMaxSellRate(initial.market, 1);
+        setShortfallAllowance(0);
         this.realizeDefault(initial.market, ORACLE_PRICE_SCALE / 2);
         Offer memory offer = makeSellOffer(initial.market, 2e18, MAX_TICK / 2);
-        vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
+        vm.expectRevert(IMidnightAdapterBase.ShortfallAllowanceExceeded.selector);
         directTake(offer);
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossAllowedDiscountedSale() public {
-        Offer memory initial = freshPosition(MAX_TICK);
+    function testBackingAllowedDiscountedSale() public {
+        Offer memory initial = freshPosition(TickLib.priceToTick(0.9e18, DEFAULT_TICK_SPACING));
         skip(2 days);
-        deal(address(loanToken), address(realVault), 6e18);
-        setMaxSellRate(initial.market, uint256(1e18).mulDivUp(1, initial.market.maturity - block.timestamp));
+        deal(address(loanToken), address(realVault), 10e18 - adapter.realAssets());
         directTake(makeSellOffer(initial.market, 0.08e18, MAX_TICK / 2));
         assertEq(realVault._totalAssets(), 10e18);
         assertGe(backing(), 10e18);
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossCallbackFirstValuationAfterDefaultBlocked() public {
+    function testBackingCallbackFirstValuationAfterDefaultBlocked() public {
         Offer memory initial = freshPosition(MAX_TICK);
         this.realizeDefault(initial.market, ORACLE_PRICE_SCALE / 2);
         uint256 expected = realVault.totalAssets();
-        EagerLossCallback callback = newCallback();
+        SaleCallback callback = newCallback();
         callback.push(
             address(adapter), abi.encodeCall(IAdapter.realAssets, ()), IMidnightAdapterBase.OtherSellInProgress.selector
         );
@@ -5070,32 +6695,22 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossCallbackValuationWithoutLossBlocked() public {
+    function testBackingCallbackValuationWithoutLoss() public {
         Offer memory initial = freshPosition(MAX_TICK);
-        EagerLossCallback callback = newCallback();
-        callback.push(
-            address(adapter), abi.encodeCall(IAdapter.realAssets, ()), IMidnightAdapterBase.OtherSellInProgress.selector
-        );
-        callback.push(
-            address(realVault),
-            abi.encodeCall(IVaultV2.accrueInterest, ()),
-            IMidnightAdapterBase.OtherSellInProgress.selector
-        );
-        callback.push(
-            address(realVault),
-            abi.encodeCall(realVault.deposit, (1e18, recipient)),
-            IMidnightAdapterBase.OtherSellInProgress.selector
-        );
+        SaleCallback callback = newCallback();
+        callback.push(address(adapter), abi.encodeCall(IAdapter.realAssets, ()), bytes4(0));
+        callback.push(address(realVault), abi.encodeCall(IVaultV2.accrueInterest, ()), bytes4(0));
+        callback.push(address(realVault), abi.encodeCall(realVault.deposit, (1e18, recipient)), bytes4(0));
         callbackSale(makeSellOffer(initial.market, 4e18, MAX_TICK), callback);
-        assertEq(realVault._totalAssets(), 10e18);
-        assertEq(backing(), 10e18);
-        assertEq(realVault.balanceOf(recipient), 0);
+        assertEq(realVault._totalAssets(), 11e18);
+        assertEq(backing(), 11e18);
+        assertEq(realVault.balanceOf(recipient), 1e18);
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossPreaccruedCallbackDepositWorks() public {
+    function testBackingPreaccruedCallbackDepositWorks() public {
         Offer memory initial = freshPosition(MAX_TICK);
-        EagerLossCallback callback = newCallback();
+        SaleCallback callback = newCallback();
         callback.push(address(realVault), abi.encodeCall(realVault.deposit, (1e18, recipient)), bytes4(0));
         this.accruedCallbackSale(makeSellOffer(initial.market, 4e18, MAX_TICK), callback);
         assertEq(realVault._totalAssets(), 11e18);
@@ -5104,9 +6719,9 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossDefaultDuringParSale() public {
+    function testBackingDefaultDuringParSale() public {
         Offer memory initial = freshPosition(MAX_TICK);
-        EagerLossCallback callback = newCallback();
+        SaleCallback callback = newCallback();
         callback.push(
             address(this), abi.encodeCall(this.realizeDefault, (initial.market, ORACLE_PRICE_SCALE / 2)), bytes4(0)
         );
@@ -5117,22 +6732,22 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossDefaultDuringDiscountedSaleReverts() public {
+    function testBackingDefaultDuringDiscountedSaleReverts() public {
         Offer memory initial = freshPosition(MAX_TICK);
-        setMaxSellRate(initial.market, 1);
-        EagerLossCallback callback = newCallback();
+        setShortfallAllowance(0);
+        SaleCallback callback = newCallback();
         callback.push(
             address(this), abi.encodeCall(this.realizeDefault, (initial.market, ORACLE_PRICE_SCALE / 2)), bytes4(0)
         );
         Offer memory offer = makeSellOffer(initial.market, 4e18, MAX_TICK / 2);
-        vm.expectRevert(IMidnightAdapterBase.SellRateTooHigh.selector);
+        vm.expectRevert(IMidnightAdapterBase.ShortfallAllowanceExceeded.selector);
         callbackSale(offer, callback);
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossFullSaleThenCompleteDefault() public {
+    function testBackingFullSaleThenCompleteDefault() public {
         Offer memory initial = freshPosition(MAX_TICK);
-        EagerLossCallback callback = newCallback();
+        SaleCallback callback = newCallback();
         callback.push(address(this), abi.encodeCall(this.realizeDefault, (initial.market, 0)), bytes4(0));
         callbackSale(makeSellOffer(initial.market, 8e18, MAX_TICK), callback);
         assertEq(backing(), 10e18);
@@ -5141,9 +6756,9 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossDefaultAndPositionUpdateDuringSale() public {
+    function testBackingDefaultAndPositionUpdateDuringSale() public {
         Offer memory initial = freshPosition(MAX_TICK);
-        EagerLossCallback callback = newCallback();
+        SaleCallback callback = newCallback();
         callback.push(
             address(this), abi.encodeCall(this.realizeDefault, (initial.market, ORACLE_PRICE_SCALE / 2)), bytes4(0)
         );
@@ -5157,9 +6772,10 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossSameMarketMutationsBlocked() public {
+    function testBackingSameMarketMutationsBlocked() public {
         Offer memory initial = freshPosition(MAX_TICK);
-        EagerLossCallback callback = newCallback();
+        SaleCallback callback = newCallback();
+        realVault.transfer(address(callback), 1);
         submitAndCall(realVault, abi.encodeCall(IVaultV2.setIsAllocator, (address(callback), true)));
         Offer memory innerBuy = makeBuyOffer(7 days, 1e18, MAX_TICK);
         innerBuy.group = bytes32("nested purchase");
@@ -5197,21 +6813,22 @@ contract MidnightAdapterTest is Test {
             IMidnightAdapterBase.SellInProgress.selector
         );
         callback.push(
-            address(adapter),
-            abi.encodeCall(IMidnightAdapterBase.withdrawToVault, (initial.market, 0)),
+            address(realVault),
+            abi.encodeCall(IVaultV2.deallocate, (address(adapter), abi.encode(initial.market), 0)),
             IMidnightAdapterBase.SellInProgress.selector
         );
-        (Offer memory forced, bytes32 root_) = makeForceDeallocateOffer(initial.market, 1e15);
-        bytes memory data = abi.encode(forced, abi.encode(root_, 0, proof([forced])));
         callback.push(
             address(realVault),
-            abi.encodeCall(IVaultV2.forceDeallocate, (address(adapter), data, 1e15, address(callback))),
+            abi.encodeCall(
+                IVaultV2.forceDeallocate,
+                (address(adapter), abi.encode(initial.market, address(callback)), 1e15, address(callback))
+            ),
             IMidnightAdapterBase.SellInProgress.selector
         );
         Offer memory externalBuy = makeExternalOffer(initial.market, true, 1e18, MAX_TICK);
         callback.push(
             address(adapter),
-            abi.encodeCall(IMidnightAdapterBase.take, (externalBuy, "", externalBuy.maxUnits)),
+            abi.encodeCall(IMidnightAdapterBase.take, (externalBuy, "", externalBuy.maxUnits, "")),
             IMidnightAdapterBase.SellInProgress.selector
         );
         callbackSale(makeSellOffer(initial.market, 4e18, MAX_TICK), callback);
@@ -5220,11 +6837,11 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossCrossMarketSnapshotBlocked() public {
+    function testBackingCrossMarketSnapshotBlocked() public {
         Offer memory initial = freshPosition(MAX_TICK);
         this.realizeDefault(initial.market, ORACLE_PRICE_SCALE / 2);
         uint256 expected = realVault.totalAssets();
-        EagerLossCallback callback = newCallback();
+        SaleCallback callback = newCallback();
         Offer memory inner = makeBuyOffer(6 days, 1e18, MAX_TICK);
         callback.push(
             address(midnight),
@@ -5249,9 +6866,9 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossCrossMarketBuyRequiresSnapshot(bool accrued) public {
+    function testBackingCrossMarketBuy(bool accrued) public {
         Offer memory initial = freshPosition(MAX_TICK);
-        EagerLossCallback callback = newCallback();
+        SaleCallback callback = newCallback();
         Offer memory inner = makeBuyOffer(6 days, 1e18, MAX_TICK);
         midnight.supplyCollateral(inner.market, 0, 2e18, address(callback));
         callback.push(
@@ -5268,7 +6885,7 @@ contract MidnightAdapterTest is Test {
                     ""
                 )
             ),
-            accrued ? bytes4(0) : IMidnightAdapterBase.OtherSellInProgress.selector
+            bytes4(0)
         );
         if (accrued) {
             this.accruedCallbackSale(makeSellOffer(initial.market, 4e18, MAX_TICK), callback);
@@ -5278,16 +6895,16 @@ contract MidnightAdapterTest is Test {
         assertEq(realVault._totalAssets(), 10e18);
         assertEq(backing(), 10e18);
         assertEq(adapter.marketData(_marketId(initial.market)).netCredit, 4e18);
-        assertEq(adapter.marketData(_marketId(inner.market)).netCredit, accrued ? 1e18 : 0);
+        assertEq(adapter.marketData(_marketId(inner.market)).netCredit, 1e18);
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossCrossMarketFullSaleDuringSale(bool accrued) public {
+    function testBackingCrossMarketFullSaleDuringSale(bool accrued) public {
         Offer memory initial = freshPosition(MAX_TICK);
         Offer memory second = makeBuyOffer(6 days, 1e18, MAX_TICK);
         midnight.supplyCollateral(second.market, 0, 2e18, taker);
         directTake(second);
-        EagerLossCallback callback = newCallback();
+        SaleCallback callback = newCallback();
         Offer memory inner = makeSellOffer(second.market, 1e18, MAX_TICK);
         callback.push(
             address(midnight),
@@ -5310,9 +6927,9 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossDefaultDuringSaleBlocksOnlyUnassistedReads() public {
+    function testBackingDefaultDuringSaleBlocksOnlyUnassistedReads() public {
         Offer memory initial = freshPosition(MAX_TICK);
-        EagerLossCallback callback = newCallback();
+        SaleCallback callback = newCallback();
         callback.push(
             address(this), abi.encodeCall(this.realizeDefault, (initial.market, ORACLE_PRICE_SCALE / 2)), bytes4(0)
         );
@@ -5334,7 +6951,7 @@ contract MidnightAdapterTest is Test {
         assertEq(realVault._totalAssets(), backing());
     }
 
-    function saleThenDeposit(Offer memory offer, EagerLossCallback callback) external {
+    function saleThenDeposit(Offer memory offer, SaleCallback callback) external {
         callbackSale(offer, callback);
         assertFalse(midnight.liquidationLocked(_marketId(offer.market), address(adapter)));
         assertEq(realVault.firstTotalAssets(), 0);
@@ -5344,9 +6961,9 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossPartialSaleThenCompleteDefault() public {
+    function testBackingPartialSaleThenCompleteDefault() public {
         Offer memory initial = freshPosition(MAX_TICK);
-        EagerLossCallback callback = newCallback();
+        SaleCallback callback = newCallback();
         callback.push(address(this), abi.encodeCall(this.realizeDefault, (initial.market, 0)), bytes4(0));
         callback.push(
             address(adapter), abi.encodeCall(IAdapter.realAssets, ()), IMidnightAdapterBase.OtherSellInProgress.selector
@@ -5364,27 +6981,24 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossSaleThenDefault(bool zeroSnapshot) public {
+    function testBackingSaleThenDefault() public {
         Offer memory initial = freshPosition(MAX_TICK);
-        if (zeroSnapshot) {
-            stdstore.enable_packed_slots().target(address(realVault)).sig("_totalAssets()").checked_write(uint256(0));
-        }
-        this.saleThenDefault(makeSellOffer(initial.market, 4e18, MAX_TICK), zeroSnapshot);
+        this.saleThenDefault(makeSellOffer(initial.market, 4e18, MAX_TICK));
     }
 
-    function saleThenDefault(Offer memory offer, bool zeroSnapshot) external {
+    function saleThenDefault(Offer memory offer) external {
         directTake(offer);
         assertEq(realVault.firstTotalAssets(), 0);
         assertEq(adapter.realAssets(), 4e18);
         this.realizeDefault(offer.market, 0);
         assertEq(adapter.realAssets(), 0, "temporary valuation cleared in the same transaction");
         realVault.accrueInterest();
-        assertEq(realVault.firstTotalAssets(), zeroSnapshot ? 0 : 6e18);
-        assertEq(realVault.totalAssets(), zeroSnapshot ? 0 : 6e18);
+        assertEq(realVault.firstTotalAssets(), 6e18);
+        assertEq(realVault.totalAssets(), 6e18);
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossSaleDoesNotAccrue(bool takerSale) public {
+    function testBackingSaleDoesNotAccrue(bool takerSale) public {
         Offer memory initial = freshPosition(MAX_TICK);
         Offer memory offer = takerSale
             ? makeExternalOffer(initial.market, true, 4e18, MAX_TICK)
@@ -5399,7 +7013,7 @@ contract MidnightAdapterTest is Test {
         uint256 lastUpdate = realVault.lastUpdate();
         if (takerSale) {
             vm.prank(signerAllocator);
-            adapter.take(offer, "", offer.maxUnits);
+            adapter.take(offer, "", offer.maxUnits, "");
         } else {
             directTake(offer);
         }
@@ -5409,7 +7023,7 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossSequentialSalesInSameTransaction() public {
+    function testBackingSequentialSalesInSameTransaction() public {
         Offer memory initial = freshPosition(MAX_TICK);
         this.sequentialSales(initial.market);
     }
@@ -5436,19 +7050,18 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossFuzzDefaultDuringSale(uint256 elapsed, uint256 fee, uint256 sold, bool updatePosition)
-        public
-    {
+    function testBackingFuzzDefaultDuringSale(uint256 elapsed, uint256 fee, uint256 sold, bool updatePosition) public {
         midnight.setDefaultContinuousFee(address(loanToken), bound(fee, 0, MAX_CONTINUOUS_FEE));
         Offer memory initial = freshPosition(TickLib.priceToTick(0.9e18, DEFAULT_TICK_SPACING));
         skip(bound(elapsed, 0, 7 days));
+        if (block.timestamp >= initial.market.maturity) setForceSellable(_marketId(initial.market));
         (uint128 credit, uint128 pendingFee,) =
             midnight.updatePositionView(initial.market, _marketId(initial.market), address(adapter));
         sold = bound(sold, 1, credit);
         uint256 soldNet = sold - uint256(pendingFee).mulDivUp(sold, credit);
         uint256 oldNet = credit - pendingFee;
         uint256 remainingInterest = oldNet - adapter.realAssets();
-        EagerLossCallback callback = newCallback();
+        SaleCallback callback = newCallback();
         callback.push(
             address(this), abi.encodeCall(this.realizeDefault, (initial.market, ORACLE_PRICE_SCALE / 2)), bytes4(0)
         );
@@ -5472,11 +7085,12 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossFuzzSaleBaseline(uint256 elapsed, uint256 fee, uint256 sold, bool loss) public {
+    function testBackingFuzzSaleBaseline(uint256 elapsed, uint256 fee, uint256 sold, bool loss) public {
         fee = bound(fee, 0, MAX_CONTINUOUS_FEE);
         midnight.setDefaultContinuousFee(address(loanToken), fee);
         Offer memory initial = freshPosition(TickLib.priceToTick(0.9e18, DEFAULT_TICK_SPACING));
         skip(bound(elapsed, 0, 7 days));
+        if (block.timestamp >= initial.market.maturity) setForceSellable(_marketId(initial.market));
         if (loss) this.realizeDefault(initial.market, ORACLE_PRICE_SCALE / 2);
         (uint128 credit,,) = midnight.updatePositionView(initial.market, _marketId(initial.market), address(adapter));
         sold = bound(sold, 1, credit);
@@ -5489,7 +7103,7 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossFuzzBuyAfterDefault(uint256 elapsed, uint256 fee, uint256 assets) public {
+    function testBackingFuzzBuyAfterDefault(uint256 elapsed, uint256 fee, uint256 assets) public {
         fee = bound(fee, 0, MAX_CONTINUOUS_FEE);
         midnight.setDefaultContinuousFee(address(loanToken), fee);
         Offer memory initial = freshPosition(TickLib.priceToTick(0.9e18, DEFAULT_TICK_SPACING));
@@ -5506,36 +7120,64 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossSelfFunding(bool sameMarket, bool fullWithdrawal) public {
+    function testBackingSelfFunding(bool sameMarket, bool fullWithdrawal) public {
         Offer memory initial = freshPosition(MAX_TICK);
         vm.prank(taker);
         midnight.repay(initial.market, 8e18, taker, address(0), "");
 
         uint256 withdrawnAssets = fullWithdrawal ? 8e18 : 3e18;
-        Offer memory offer = makeBuyOffer(sameMarket ? 7 days : 6 days, 2e18 + withdrawnAssets, MAX_TICK);
+        Offer memory offer = makeBuyOffer(sameMarket ? 7 days : 6 days, withdrawnAssets, MAX_TICK);
         offer.group = bytes32("self-funded purchase");
         offer.callbackData = abi.encode(address(adapter), abi.encode(initial.market));
         midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
 
         vm.expectEmit(address(adapter));
         emit IMidnightAdapterBase.WithdrawToVault(
-            _marketId(initial.market), withdrawnAssets, sameMarket ? 10e18 : 8e18 - withdrawnAssets, 0
+            _marketId(initial.market), withdrawnAssets, sameMarket ? 8e18 : 8e18 - withdrawnAssets
         );
         directTake(offer);
 
-        assertEq(adapter.marketData(_marketId(initial.market)).netCredit, sameMarket ? 10e18 : 8e18 - withdrawnAssets);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, sameMarket ? 10e18 : offer.maxUnits);
+        assertEq(adapter.marketData(_marketId(initial.market)).netCredit, sameMarket ? 8e18 : 8e18 - withdrawnAssets);
+        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, sameMarket ? 8e18 : offer.maxUnits);
         assertEq(adapter.marketIdsLength(), sameMarket || fullWithdrawal ? 1 : 2);
         assertEq(midnight.withdrawable(_marketId(initial.market)), 8e18 - withdrawnAssets);
-        assertEq(realVault.allocation(adapter.adapterId()), 10e18);
-        assertEq(loanToken.balanceOf(address(realVault)), 0);
+        assertEq(realVault.allocation(adapter.adapterId()), 8e18);
+        assertEq(loanToken.balanceOf(address(realVault)), 2e18);
         assertEq(loanToken.balanceOf(address(adapter)), 0);
         assertEq(realVault._totalAssets(), 10e18);
         assertEq(backing(), 10e18);
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossSelfFundingAfterLoss(bool sameMarket) public {
+    function testBackingSelfFundingTake(bool sameMarket, bool fullWithdrawal) public {
+        Offer memory initial = freshPosition(MAX_TICK);
+        vm.prank(taker);
+        midnight.repay(initial.market, 8e18, taker, address(0), "");
+
+        uint256 withdrawnAssets = fullWithdrawal ? 8e18 : 3e18;
+        Market memory market = makeBuyOffer(sameMarket ? 7 days : 6 days, 0, MAX_TICK).market;
+        Offer memory offer = makeExternalOffer(market, false, withdrawnAssets, MAX_TICK);
+
+        vm.expectEmit(address(adapter));
+        emit IMidnightAdapterBase.WithdrawToVault(
+            _marketId(initial.market), withdrawnAssets, sameMarket ? 8e18 : 8e18 - withdrawnAssets
+        );
+        vm.prank(signerAllocator);
+        adapter.take(offer, "", offer.maxUnits, abi.encode(address(adapter), abi.encode(initial.market)));
+
+        assertEq(adapter.marketData(_marketId(initial.market)).netCredit, sameMarket ? 8e18 : 8e18 - withdrawnAssets);
+        assertEq(adapter.marketData(_marketId(market)).netCredit, sameMarket ? 8e18 : offer.maxUnits);
+        assertEq(adapter.marketIdsLength(), sameMarket || fullWithdrawal ? 1 : 2);
+        assertEq(midnight.withdrawable(_marketId(initial.market)), 8e18 - withdrawnAssets);
+        assertEq(realVault.allocation(adapter.adapterId()), 8e18);
+        assertEq(loanToken.balanceOf(address(realVault)), 2e18);
+        assertEq(loanToken.balanceOf(address(adapter)), 0);
+        assertEq(realVault._totalAssets(), 10e18);
+        assertEq(backing(), 10e18);
+    }
+
+    /// forge-config: default.isolate = true
+    function testBackingSelfFundingAfterLoss(bool sameMarket) public {
         Offer memory initial = freshPosition(MAX_TICK);
         vm.prank(taker);
         midnight.repay(initial.market, 4e18, taker, address(0), "");
@@ -5551,32 +7193,37 @@ contract MidnightAdapterTest is Test {
         midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
         directTake(offer);
 
-        assertEq(adapter.marketData(_marketId(initial.market)).netCredit, sameMarket ? expected : expected - 3e18);
-        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, sameMarket ? expected : 3e18);
-        assertEq(midnight.withdrawable(_marketId(initial.market)), 3e18);
-        assertEq(realVault.allocation(adapter.adapterId()), expected);
-        assertEq(loanToken.balanceOf(address(realVault)), 0);
+        assertEq(
+            adapter.marketData(_marketId(initial.market)).netCredit, sameMarket ? expected - 2e18 : expected - 5e18
+        );
+        assertEq(adapter.marketData(_marketId(offer.market)).netCredit, sameMarket ? expected - 2e18 : 3e18);
+        assertEq(midnight.withdrawable(_marketId(initial.market)), 1e18);
+        assertEq(realVault.allocation(adapter.adapterId()), expected - 2e18);
+        assertEq(loanToken.balanceOf(address(realVault)), 2e18);
         assertEq(realVault._totalAssets(), expected);
         assertEq(backing(), expected);
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossSelfFundingSkippedWithEnoughIdleAssets() public {
+    function testBackingSelfFundingIgnoresIdleAssets() public {
         Offer memory initial = freshPosition(MAX_TICK);
+        vm.prank(taker);
+        midnight.repay(initial.market, 8e18, taker, address(0), "");
+
         Offer memory offer = makeBuyOffer(6 days, 1e18, MAX_TICK);
-        offer.callbackData = abi.encode(address(adapter), hex"01");
+        offer.callbackData = abi.encode(address(adapter), abi.encode(initial.market));
         midnight.supplyCollateral(offer.market, 0, offer.maxUnits, taker);
         directTake(offer);
 
-        assertEq(adapter.marketData(_marketId(initial.market)).netCredit, 8e18);
+        assertEq(adapter.marketData(_marketId(initial.market)).netCredit, 7e18);
         assertEq(adapter.marketData(_marketId(offer.market)).netCredit, 1e18);
-        assertEq(loanToken.balanceOf(address(realVault)), 1e18);
+        assertEq(loanToken.balanceOf(address(realVault)), 2e18);
         assertEq(realVault._totalAssets(), 10e18);
         assertEq(backing(), 10e18);
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossSelfFundingInsufficientLiquidityReverts() public {
+    function testBackingSelfFundingInsufficientLiquidityReverts() public {
         Offer memory initial = freshPosition(MAX_TICK);
         Offer memory offer = makeBuyOffer(6 days, 3e18, MAX_TICK);
         offer.callbackData = abi.encode(address(adapter), abi.encode(initial.market));
@@ -5593,23 +7240,23 @@ contract MidnightAdapterTest is Test {
     }
 
     /// forge-config: default.isolate = true
-    function testEagerLossSelfFundingDuringSale(bool accrued, bool fundingLocked) public {
+    function testBackingSelfFundingDuringSale(bool accrued, bool fundingLocked) public {
         Offer memory initial = freshPosition(MAX_TICK);
         Market memory fundingMarket = initial.market;
         if (!fundingLocked) {
-            Offer memory second = makeBuyOffer(6 days, 1e18, MAX_TICK);
+            Offer memory second = makeBuyOffer(6 days, 2e18, MAX_TICK);
             midnight.supplyCollateral(second.market, 0, second.maxUnits, taker);
             directTake(second);
             fundingMarket = second.market;
         }
         vm.prank(taker);
-        midnight.repay(fundingMarket, 1e18, taker, address(0), "");
+        midnight.repay(fundingMarket, fundingLocked ? 3e18 : 2e18, taker, address(0), "");
 
-        EagerLossCallback callback = newCallback();
+        SaleCallback callback = newCallback();
         Offer memory inner = makeBuyOffer(5 days, fundingLocked ? 3e18 : 2e18, MAX_TICK);
         inner.callbackData = abi.encode(address(adapter), abi.encode(fundingMarket));
         midnight.supplyCollateral(inner.market, 0, inner.maxUnits, address(callback));
-        bool succeeds = accrued && !fundingLocked;
+        bool succeeds = !fundingLocked;
         callback.push(
             address(midnight),
             abi.encodeCall(
@@ -5624,11 +7271,7 @@ contract MidnightAdapterTest is Test {
                     ""
                 )
             ),
-            succeeds
-                ? bytes4(0)
-                : (accrued
-                        ? IMidnightAdapterBase.SellInProgress.selector
-                        : IMidnightAdapterBase.OtherSellInProgress.selector)
+            succeeds ? bytes4(0) : IMidnightAdapterBase.SellInProgress.selector
         );
         if (accrued) {
             this.accruedCallbackSale(makeSellOffer(initial.market, 4e18, MAX_TICK), callback);
@@ -5638,386 +7281,9 @@ contract MidnightAdapterTest is Test {
 
         assertEq(adapter.marketData(_marketId(initial.market)).netCredit, 4e18);
         assertEq(adapter.marketData(_marketId(inner.market)).netCredit, succeeds ? inner.maxUnits : 0);
-        assertEq(midnight.withdrawable(_marketId(fundingMarket)), succeeds ? 0 : 1e18);
-        assertEq(realVault.allocation(adapter.adapterId()), fundingLocked ? 4e18 : (succeeds ? 6e18 : 5e18));
+        assertEq(midnight.withdrawable(_marketId(fundingMarket)), succeeds ? 0 : 3e18);
+        assertEq(realVault.allocation(adapter.adapterId()), fundingLocked ? 4e18 : 6e18);
         assertEq(realVault._totalAssets(), 10e18);
         assertEq(backing(), 10e18);
-    }
-
-    /* FORCE DEALLOCATE BUYER CALLBACK */
-
-    // What a buyer callback can and cannot do while the adapter sells to it through forceDeallocate.
-
-    SetterRatifier internal buyerRatifier;
-
-    function newBuyer() internal returns (ForceDeallocateBuyer buyer) {
-        buyer = new ForceDeallocateBuyer(address(midnight));
-        buyerRatifier = new SetterRatifier(address(midnight));
-        deal(address(loanToken), address(buyer), 100e18);
-        buyer.exec(address(loanToken), abi.encodeCall(IERC20.approve, (address(midnight), type(uint256).max)));
-        buyer.exec(address(loanToken), abi.encodeCall(IERC20.approve, (address(adapter), type(uint256).max)));
-        buyer.exec(address(loanToken), abi.encodeCall(IERC20.approve, (address(realVault), type(uint256).max)));
-        buyer.exec(
-            address(midnight), abi.encodeCall(IMidnight.setIsAuthorized, (address(buyerRatifier), true, address(buyer)))
-        );
-    }
-
-    /// @dev Par buy offer made by `buyer`, with `buyer` as callback, ratified through buyerRatifier.
-    function callbackOffer(Market memory market, uint256 assets, ForceDeallocateBuyer buyer)
-        internal
-        returns (Offer memory, bytes memory)
-    {
-        return callbackOffer(market, assets, buyer, MAX_TICK);
-    }
-
-    function callbackOffer(Market memory market, uint256 assets, ForceDeallocateBuyer buyer, uint256 tick)
-        internal
-        returns (Offer memory offer, bytes memory ratifierData_)
-    {
-        offer = storedOffer;
-        offer.market = market;
-        offer.buy = true;
-        offer.maker = address(buyer);
-        offer.tick = tick;
-        offer.maxUnits = uint128(assets);
-        offer.expiry = block.timestamp;
-        offer.callback = address(buyer);
-        offer.callbackData = hex"";
-        offer.receiverIfMakerIsSeller = address(0);
-        offer.ratifier = address(buyerRatifier);
-        offer.group = bytes32(vm.randomUint());
-        bytes32 root_ = HashLib.hashOffer(offer);
-        buyer.exec(
-            address(buyerRatifier), abi.encodeCall(SetterRatifier.setIsRootRatified, (address(buyer), root_, true))
-        );
-        ratifierData_ = abi.encode(root_, uint256(0), new bytes32[](0));
-    }
-
-    function callbackForceDeallocate(Market memory market, uint256 assets, ForceDeallocateBuyer buyer)
-        internal
-        returns (uint256)
-    {
-        (Offer memory offer, bytes memory ratifierData_) = callbackOffer(market, assets, buyer);
-        loanToken.approve(address(adapter), assets);
-        return realVault.forceDeallocate(address(adapter), abi.encode(offer, ratifierData_), assets, address(this));
-    }
-
-    /// forge-config: default.isolate = true
-    /// @dev Valuation is a no-op (the adapter accrued the vault before the take), the adapter cannot be valued on its own, deposits and withdrawals go through at the snapshot price, same-market mutations are blocked.
-    function testCbVaultAndAdapterReentry() public {
-        Offer memory initial = freshPosition(MAX_TICK);
-        Market memory market = initial.market;
-        ForceDeallocateBuyer buyer = newBuyer();
-        buyer.exec(address(realVault), abi.encodeCall(realVault.deposit, (1e18, address(buyer))));
-        uint256 sharesBefore = realVault.balanceOf(address(buyer));
-
-        buyer.push(address(realVault), abi.encodeCall(IVaultV2.accrueInterest, ()), bytes4(0));
-        buyer.push(
-            address(adapter), abi.encodeCall(IAdapter.realAssets, ()), IMidnightAdapterBase.OtherSellInProgress.selector
-        );
-        buyer.push(address(realVault), abi.encodeCall(realVault.deposit, (1e18, address(buyer))), bytes4(0));
-        buyer.push(
-            address(realVault), abi.encodeCall(realVault.withdraw, (0.5e18, address(buyer), address(buyer))), bytes4(0)
-        );
-        (Offer memory nested, bytes memory nestedData) = callbackOffer(market, 1e18, buyer);
-        buyer.push(
-            address(realVault),
-            abi.encodeCall(
-                IVaultV2.forceDeallocate, (address(adapter), abi.encode(nested, nestedData), 1e18, address(buyer))
-            ),
-            IMidnightAdapterBase.SellInProgress.selector
-        );
-        buyer.push(
-            address(adapter),
-            abi.encodeCall(IMidnightAdapterBase.withdrawToVault, (market, 0)),
-            IMidnightAdapterBase.SellInProgress.selector
-        );
-        Offer memory adapterBuy = makeBuyOffer(7 days, 1e18, MAX_TICK);
-        adapterBuy.market = market;
-        adapterBuy.group = bytes32("nested purchase");
-        buyer.push(
-            address(midnight),
-            abi.encodeCall(
-                IMidnight.take,
-                (
-                    adapterBuy,
-                    ratify([adapterBuy], signerAllocator),
-                    adapterBuy.maxUnits,
-                    address(buyer),
-                    address(buyer),
-                    address(0),
-                    ""
-                )
-            ),
-            IMidnightAdapterBase.SellInProgress.selector
-        );
-        callbackForceDeallocate(market, 4e18, buyer);
-        assertTrue(buyer.called(), "callback ran");
-
-        bytes32 marketId = _marketId(market);
-        assertEq(adapter.marketData(marketId).netCredit, 4e18, "netCredit");
-        assertEq(realVault.allocation(adapter.adapterId()), 4e18, "adapter id");
-        assertEq(loanToken.balanceOf(address(adapter)), 0, "adapter holds nothing");
-        // 10 initial + 1 pre-deposit + 1 callback deposit - 0.5 callback withdraw + 4 sold ... - 4 credit
-        assertEq(backing(), 11.5e18, "backing");
-        assertEq(realVault.totalAssets(), 11.5e18 - 0.08e18, "totalAssets net of the penalty");
-        // The callback depositor got exactly what it paid for.
-        assertApproxEqAbs(
-            realVault.previewRedeem(realVault.balanceOf(address(buyer)) - sharesBefore), 0.5e18, 1, "no free shares"
-        );
-    }
-
-    /// forge-config: default.isolate = true
-    /// @dev A nested forceDeallocate on another market completes inside the callback; both sales are accounted.
-    function testCbNestedForceDeallocateOtherMarket() public {
-        Offer memory initial = freshPosition(MAX_TICK);
-        Offer memory other = buyOnRealVault(6 days, 1e18);
-        skip(1 days);
-        ForceDeallocateBuyer buyer = newBuyer();
-        buyer.exec(address(realVault), abi.encodeCall(realVault.deposit, (1e18, address(buyer))));
-
-        (Offer memory nested, bytes memory nestedData) = callbackOffer(other.market, 1e18, buyer);
-        buyer.push(
-            address(realVault),
-            abi.encodeCall(
-                IVaultV2.forceDeallocate, (address(adapter), abi.encode(nested, nestedData), 1e18, address(buyer))
-            ),
-            bytes4(0)
-        );
-
-        callbackForceDeallocate(initial.market, 4e18, buyer);
-        assertTrue(buyer.called(), "callback ran");
-
-        assertEq(adapter.marketData(_marketId(initial.market)).netCredit, 4e18, "netCredit initial");
-        assertEq(adapter.marketData(_marketId(other.market)).netCredit, 0, "netCredit other");
-        assertEq(adapter.marketIdsLength(), 1, "markets");
-        assertEq(realVault.allocation(adapter.adapterId()), 4e18, "adapter id");
-        assertEq(loanToken.balanceOf(address(adapter)), 0, "adapter holds nothing");
-        assertEq(loanToken.balanceOf(address(realVault)), 1e18 + 1e18 + 1e18 + 4e18, "idle");
-        assertEq(backing(), 11e18, "backing");
-        assertEq(realVault.totalAssets(), 11e18 - 0.02e18 - 0.08e18, "totalAssets net of penalties");
-        assertEq(adapter.shortfallAllowance(), 0.045e18, "allowance refreshed before nested exit");
-        adapter.withdrawToVault(initial.market, 0);
-        assertEq(adapter.shortfallAllowance(), 0.02e18, "next update clamps to final exposure");
-    }
-
-    /// forge-config: default.isolate = true
-    function testCbNestedSalePreservesSpentShortfall(bool instantRefill) public {
-        Offer memory initial = freshPosition(MAX_TICK);
-        Offer memory other = buyOnRealVault(6 days, 1e18);
-        setShortfallParams(0.1e18, instantRefill ? 0 : 1 days);
-        setMaxSellRate(other.market, type(uint256).max);
-        skip(1 days);
-        ForceDeallocateBuyer buyer = newBuyer();
-        Offer memory sale = makeSellOffer(other.market, 1e18, MAX_TICK / 2);
-        buyer.push(
-            address(midnight),
-            abi.encodeCall(
-                IMidnight.take,
-                (sale, ratify([sale], signerAllocator), 1e18, address(buyer), address(0), address(0), "")
-            ),
-            bytes4(0)
-        );
-
-        callbackForceDeallocate(initial.market, 4e18, buyer);
-
-        assertTrue(buyer.called(), "callback ran");
-        assertEq(adapter.totalNetCredit(), 4e18);
-        assertEq(adapter.shortfallAllowance(), 0.4e18, "outer operation does not refill after nested sale");
-        assertEq(adapter.shortfallUpdatedAt(), vm.getBlockTimestamp());
-    }
-
-    /// forge-config: default.isolate = true
-    /// @dev The adapter can buy on another market inside the callback (the vault is already accrued).
-    function testCbNestedAdapterBuyOtherMarket(bool longBuy) public {
-        Offer memory initial = freshPosition(MAX_TICK);
-        decreaseDurationCap(1, 0.8e18);
-        ForceDeallocateBuyer buyer = newBuyer();
-        buyer.push(address(this), abi.encodeCall(this.assertDurationAllocation, (1, 8e18)), bytes4(0));
-        Offer memory adapterBuy = makeBuyOffer(longBuy ? 8 days : 6 days, 1e18, MAX_TICK);
-        deal(storedCollaterals[0].token, address(buyer), 10e18);
-        buyer.exec(storedCollaterals[0].token, abi.encodeCall(IERC20.approve, (address(midnight), type(uint256).max)));
-        buyer.exec(
-            address(midnight), abi.encodeCall(IMidnight.supplyCollateral, (adapterBuy.market, 0, 2e18, address(buyer)))
-        );
-        buyer.push(
-            address(midnight),
-            abi.encodeCall(
-                IMidnight.take,
-                (
-                    adapterBuy,
-                    ratify([adapterBuy], signerAllocator),
-                    adapterBuy.maxUnits,
-                    address(buyer),
-                    address(buyer),
-                    address(0),
-                    ""
-                )
-            ),
-            longBuy ? IMidnightAdapterBase.DurationRelativeCapExceeded.selector : bytes4(0)
-        );
-
-        callbackForceDeallocate(initial.market, 4e18, buyer);
-        assertTrue(buyer.called(), "callback ran");
-
-        assertEq(adapter.marketData(_marketId(initial.market)).netCredit, 4e18, "netCredit initial");
-        assertEq(adapter.marketData(_marketId(adapterBuy.market)).netCredit, longBuy ? 0 : 1e18, "netCredit bought");
-        assertEq(realVault.allocation(adapter.adapterId()), longBuy ? 4e18 : 5e18, "adapter id");
-        assertEq(loanToken.balanceOf(address(adapter)), 0, "adapter holds nothing");
-        assertEq(loanToken.balanceOf(address(realVault)), longBuy ? 6e18 : 5e18, "idle");
-        assertEq(storedDurationAllocations(adapter)[1], 4e18, "completed sale releases capacity");
-        assertEq(backing(), 10e18, "backing");
-    }
-
-    /// forge-config: default.isolate = true
-    /// @dev Realizing a default inside the callback and exiting at the snapshot price gives the same result as doing it without any callback (see testNoCbAccrueLiquidateRedeem): the callback adds nothing.
-    function testCbLossDuringForceDeallocateThenRedeem() public {
-        Offer memory initial = freshPosition(MAX_TICK);
-        ForceDeallocateBuyer buyer = newBuyer();
-        buyer.exec(address(realVault), abi.encodeCall(realVault.deposit, (2e18, address(buyer))));
-        uint256 buyerBalanceBefore = loanToken.balanceOf(address(buyer));
-        uint256 buyerShares = realVault.balanceOf(address(buyer));
-
-        buyer.push(
-            address(this), abi.encodeCall(this.realizeDefault, (initial.market, ORACLE_PRICE_SCALE / 2)), bytes4(0)
-        );
-        buyer.push(
-            address(realVault),
-            abi.encodeCall(realVault.redeem, (buyerShares, address(buyer), address(buyer))),
-            bytes4(0)
-        );
-
-        callbackForceDeallocate(initial.market, 1e15, buyer);
-        assertTrue(buyer.called(), "callback ran");
-
-        // Exited whole at the pre-loss price (minus the 1e15 paid for the credit bought).
-        assertEq(loanToken.balanceOf(address(buyer)), buyerBalanceBefore + 2e18 - 1e15, "buyer proceeds");
-        assertEq(realVault.totalAssets(), backing(), "loss visible after the tx");
-        assertEq(
-            realVault.allocation(adapter.adapterId()), adapter.marketData(_marketId(initial.market)).netCredit, "caps"
-        );
-        assertApproxEqAbs(backing(), 10e18 - 4e18 + 1e15 / 2, 2, "half of the remaining credit is lost");
-    }
-
-    /// forge-config: default.isolate = true
-    /// @dev Baseline without any callback: accrue, realize a default, redeem in one transaction exits at the pre-loss price. This is a property of the vault's once-per-transaction accrual, not of callbacks.
-    function testNoCbAccrueLiquidateRedeem() public {
-        Offer memory initial = freshPosition(MAX_TICK);
-        address exiter = makeAddr("exiter");
-        deal(address(loanToken), exiter, 2e18);
-        vm.startPrank(exiter);
-        loanToken.approve(address(realVault), type(uint256).max);
-        realVault.deposit(2e18, exiter);
-        vm.stopPrank();
-        uint256 exiterShares = realVault.balanceOf(exiter);
-
-        this.accrueLiquidateRedeem(initial.market, exiter, exiterShares);
-
-        assertEq(loanToken.balanceOf(exiter), 2e18, "exited whole");
-        assertEq(realVault.totalAssets(), backing(), "loss visible after the tx");
-        assertApproxEqAbs(backing(), 10e18 - 4e18, 2, "half of the credit is lost");
-    }
-
-    function accrueLiquidateRedeem(Market memory market, address exiter, uint256 shares) external {
-        realVault.accrueInterest();
-        this.realizeDefault(market, ORACLE_PRICE_SCALE / 2);
-        vm.prank(exiter);
-        realVault.redeem(shares, exiter, exiter);
-    }
-
-    /// forge-config: default.isolate = true
-    /// @dev Full sales on both markets, the nested one first: both markets leave the adapter's list.
-    function testCbFullSalesPopMarkets() public {
-        Offer memory initial = freshPosition(MAX_TICK);
-        Offer memory other = buyOnRealVault(6 days, 1e18);
-        ForceDeallocateBuyer buyer = newBuyer();
-        buyer.exec(address(realVault), abi.encodeCall(realVault.deposit, (1e18, address(buyer))));
-        assertEq(adapter.marketIdsLength(), 2, "two markets");
-
-        (Offer memory nested, bytes memory nestedData) = callbackOffer(other.market, 1e18, buyer);
-        buyer.push(
-            address(realVault),
-            abi.encodeCall(
-                IVaultV2.forceDeallocate, (address(adapter), abi.encode(nested, nestedData), 1e18, address(buyer))
-            ),
-            bytes4(0)
-        );
-
-        callbackForceDeallocate(initial.market, 8e18, buyer);
-        assertTrue(buyer.called(), "callback ran");
-
-        assertEq(adapter.marketIdsLength(), 0, "no markets left");
-        assertEq(adapter.marketData(_marketId(initial.market)).netCredit, 0, "netCredit initial");
-        assertEq(adapter.marketData(_marketId(other.market)).netCredit, 0, "netCredit other");
-        assertEq(realVault.allocation(adapter.adapterId()), 0, "adapter id");
-        assertEq(adapter.realAssets(), 0, "realAssets");
-        assertEq(loanToken.balanceOf(address(adapter)), 0, "adapter holds nothing");
-        assertEq(loanToken.balanceOf(address(realVault)), 11e18, "everything is idle");
-        assertEq(realVault.totalAssets(), 11e18 - 0.02e18 - 0.16e18, "totalAssets net of penalties");
-    }
-
-    /// forge-config: default.isolate = true
-    /// @dev A discounted offer with a callback: the buyer pays the discounted price to the caller, the caller pays the full amount to the vault.
-    function testCbDiscountedOffer() public {
-        Offer memory initial = freshPosition(MAX_TICK);
-        ForceDeallocateBuyer buyer = newBuyer();
-        buyer.push(address(realVault), abi.encodeCall(realVault.deposit, (1e18, address(buyer))), bytes4(0));
-        (Offer memory offer, bytes memory ratifierData_) = callbackOffer(initial.market, 2e18, buyer, discountTick);
-        uint256 received = uint256(2e18).mulDivDown(TickLib.tickToPrice(discountTick), 1e18);
-        deal(address(loanToken), address(this), 2e18 - received);
-        loanToken.approve(address(adapter), 2e18);
-        uint256 buyerBalanceBefore = loanToken.balanceOf(address(buyer));
-
-        realVault.forceDeallocate(address(adapter), abi.encode(offer, ratifierData_), 2e18, address(this));
-        assertTrue(buyer.called(), "callback ran");
-
-        assertEq(loanToken.balanceOf(address(this)), 0, "caller paid the discount");
-        assertEq(
-            loanToken.balanceOf(address(buyer)), buyerBalanceBefore - received - 1e18, "buyer paid price + deposit"
-        );
-        assertEq(loanToken.balanceOf(address(realVault)), 2e18 + 1e18 + 2e18, "idle");
-        assertEq(adapter.marketData(_marketId(initial.market)).netCredit, 6e18, "netCredit");
-        assertEq(realVault.allocation(adapter.adapterId()), 6e18, "adapter id");
-        assertEq(backing(), 11e18, "backing");
-    }
-
-    /// forge-config: default.isolate = true
-    /// @dev The callback is the payer, and the adapter has a max approval to Midnight: it must refuse to be the callback of an offer it did not make.
-    function testCbAdapterAsCallbackReverts() public {
-        Offer memory initial = freshPosition(MAX_TICK);
-        ForceDeallocateBuyer buyer = newBuyer();
-        (Offer memory offer, bytes memory ratifierData_) = callbackOffer(initial.market, 1e18, buyer);
-        offer.callback = address(adapter);
-        bytes32 root_ = HashLib.hashOffer(offer);
-        buyer.exec(
-            address(buyerRatifier), abi.encodeCall(SetterRatifier.setIsRootRatified, (address(buyer), root_, true))
-        );
-        ratifierData_ = abi.encode(root_, uint256(0), new bytes32[](0));
-
-        vm.expectRevert(IMidnightAdapterBase.NotSelf.selector);
-        realVault.forceDeallocate(address(adapter), abi.encode(offer, ratifierData_), 1e18, address(this));
-    }
-
-    /// forge-config: default.isolate = true
-    /// @dev The callback cannot collateralize or repay on behalf of the adapter, so overselling still leaves the adapter unhealthy at the end of the take.
-    function testCbOversellStillReverts() public {
-        Offer memory initial = freshPosition(MAX_TICK);
-        ForceDeallocateBuyer buyer = newBuyer();
-        deal(storedCollaterals[0].token, address(buyer), 10e18);
-        buyer.exec(storedCollaterals[0].token, abi.encodeCall(IERC20.approve, (address(midnight), type(uint256).max)));
-        buyer.push(
-            address(midnight),
-            abi.encodeCall(IMidnight.supplyCollateral, (initial.market, 0, 2e18, address(adapter))),
-            IMidnight.Unauthorized.selector
-        );
-        buyer.push(
-            address(midnight),
-            abi.encodeCall(IMidnight.repay, (initial.market, 1e18, address(adapter), address(0), "")),
-            IMidnight.Unauthorized.selector
-        );
-
-        (Offer memory offer, bytes memory ratifierData_) = callbackOffer(initial.market, 9e18, buyer);
-        vm.expectRevert(IMidnight.SellerIsLiquidatable.selector);
-        realVault.forceDeallocate(address(adapter), abi.encode(offer, ratifierData_), 9e18, address(this));
     }
 }
